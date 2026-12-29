@@ -47,7 +47,10 @@ esp32s3-platform/
 │   ├── fw/esp32s3-platform.bin  OTA 镜像目录
 │   └── keys/ed25519.key      Ed25519 私钥（32 字节 hex，注意保密）
 ├── backups/                  原小智固件整片 16MB Flash 备份 + 恢复说明（README.md）
-└── docs/design/              原始设计/需求文档（4 份）
+└── docs/
+    ├── flash.md            烧录说明（烧录文件选择/烧录/OTA/恢复原厂/排障）
+    ├── ssh.md              SSH 连接与命令手册
+    └── design/             原始设计/需求文档（4 份）
 ```
 
 ---
