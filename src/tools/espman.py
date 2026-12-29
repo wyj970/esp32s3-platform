@@ -45,6 +45,55 @@ def print_status(j):
                                 for s in j.get("services", [])))
 
 
+def req_raw(base, path, method="GET", body=None, ctype=None, timeout=120):
+    url = base + path
+    r = urllib.request.Request(url, data=body, method=method)
+    if ctype:
+        r.add_header("Content-Type", ctype)
+    with urllib.request.urlopen(r, timeout=timeout) as resp:
+        return resp.read()
+
+
+def cmd_ls(base, path):
+    j = req(base, "/api/fs/list?path=" + urllib.parse.quote(path, safe=""))
+    if not isinstance(j, dict) or not j.get("ok"):
+        print("error:", j)
+        return
+    for e in j.get("entries", []):
+        if e.get("dir"):
+            print("  <DIR>        %s/" % e["name"])
+        else:
+            print("  %10d     %s" % (e.get("size", 0), e["name"]))
+
+
+def cmd_get(base, remote, local):
+    data = req_raw(base, "/api/fs/download?path=" + urllib.parse.quote(remote, safe=""))
+    if not local:
+        local = os.path.basename(remote)
+    with open(local, "wb") as f:
+        f.write(data)
+    print("saved %s (%d bytes)" % (local, len(data)))
+
+
+def cmd_put(base, local, remote):
+    with open(local, "rb") as f:
+        data = f.read()
+    if not remote:
+        remote = "/storage/" + os.path.basename(local)
+    if remote.endswith("/"):
+        remote += os.path.basename(local)
+    url = base + "/api/fs/upload?path=" + urllib.parse.quote(remote, safe="")
+    r = urllib.request.Request(url, data=data, method="POST")
+    r.add_header("Content-Type", "application/octet-stream")
+    with urllib.request.urlopen(r, timeout=120) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    try:
+        j = json.loads(raw)
+    except Exception:
+        j = raw
+    print(j if not isinstance(j, dict) or not j.get("ok") else "uploaded %s -> %s (%d bytes)" % (local, remote, len(data)))
+
+
 def cmd_store(base):
     j = req(base, "/api/store")
     print("仓库包 (%d):" % len(j.get("packages", [])))
@@ -71,10 +120,25 @@ def main():
     p = sub.add_parser("raw"); p.add_argument("path"); p.add_argument("-X", "--method", default="GET")
     p = sub.add_parser("ota"); p.add_argument("url")
     p = sub.add_parser("ssh"); p.add_argument("rest", nargs=argparse.REMAINDER)
+    p = sub.add_parser("ls"); p.add_argument("path", nargs="?", default="/")
+    p = sub.add_parser("get"); p.add_argument("remote"); p.add_argument("local", nargs="?", default="")
+    p = sub.add_parser("put"); p.add_argument("local"); p.add_argument("remote", nargs="?", default="")
+    p = sub.add_parser("mkdir"); p.add_argument("path")
+    p = sub.add_parser("rm"); p.add_argument("path")
     args = ap.parse_args()
     base = "http://%s:%d" % (args.host, args.port)
 
-    if args.cmd == "status":
+    if args.cmd == "ls":
+        cmd_ls(base, args.path)
+    elif args.cmd == "get":
+        cmd_get(base, args.remote, args.local)
+    elif args.cmd == "put":
+        cmd_put(base, args.local, args.remote)
+    elif args.cmd == "mkdir":
+        print(req(base, "/api/fs/mkdir?path=" + urllib.parse.quote(args.path, safe=""), "POST"))
+    elif args.cmd == "rm":
+        print(req(base, "/api/fs/remove?path=" + urllib.parse.quote(args.path, safe=""), "POST"))
+    elif args.cmd == "status":
         print_status(req(base, "/api/status"))
     elif args.cmd == "store":
         cmd_store(base)

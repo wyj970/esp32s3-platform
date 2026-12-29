@@ -17,6 +17,7 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "lwip/inet.h"
@@ -33,6 +34,7 @@
 #include "mbedtls/sha256.h"
 
 #include "auth.h"
+#include "sftp_server.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "shell.h"
@@ -262,10 +264,19 @@ static void namelist_first(const char *list, char *out, size_t cap)
 /* globals / keys / rng                                                */
 /* ------------------------------------------------------------------ */
 
+#define SSH_MAX_CLIENTS 3
+typedef struct {
+    bool used;
+    int fd;
+    TaskHandle_t task;
+} ssh_client_slot_t;
+
 static volatile bool s_stop;
 static volatile bool s_running;
 static int s_listen_fd = -1;
-static volatile int s_client_fd = -1;
+static ssh_client_slot_t s_clients[SSH_MAX_CLIENTS];
+static portMUX_TYPE s_clients_mux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_kex_lock;
 static TaskHandle_t s_task;
 static int s_port = 22;
 
@@ -463,6 +474,7 @@ typedef struct {
     uint32_t remote_channel;
     uint32_t remote_window;
     uint32_t remote_maxpacket;
+    void *sftp; /* sftp_session_t* when subsystem "sftp" was requested on this channel */
 } ssh_extra_chan_t;
 
 typedef struct {
@@ -1458,6 +1470,112 @@ static void ssh_send_keepalive(ssh_conn_t *c)
     ssh_send_packet(c, buf, wb.len);
 }
 
+/* ------------------------------------------------------------------ */
+/* SFTP subsystem (runs on the main channel of a dedicated SSH session) */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    ssh_conn_t *c;
+} sftp_main_out_t;
+
+static void sftp_main_send(void *user, const uint8_t *data, size_t len)
+{
+    sftp_main_out_t *o = (sftp_main_out_t *)user;
+    ssh_channel_data(o->c, data, len);
+}
+
+typedef struct {
+    ssh_conn_t *c;
+    ssh_extra_chan_t *ec;
+} sftp_extra_out_t;
+
+static void sftp_extra_send(void *user, const uint8_t *data, size_t len)
+{
+    sftp_extra_out_t *o = (sftp_extra_out_t *)user;
+    ssh_channel_send(o->c, o->ec->remote_channel, &o->ec->remote_window, o->ec->remote_maxpacket,
+                     data, len);
+}
+
+static int sftp_loop(ssh_conn_t *c, sftp_session_t *sess)
+{
+    sftp_main_out_t out = {.c = c};
+    int64_t last_tx_us = esp_timer_get_time();
+    while (!s_stop && c->channel_open) {
+        fd_set rfds;
+        struct timeval tv = {0, 100000};
+        FD_ZERO(&rfds);
+        FD_SET(c->fd, &rfds);
+        int r = select(c->fd + 1, &rfds, NULL, NULL, &tv);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) {
+            if ((esp_timer_get_time() - last_tx_us) / 1000 >= 10000) {
+                ssh_send_keepalive(c);
+                last_tx_us = esp_timer_get_time();
+            }
+            continue;
+        }
+        uint8_t *pl;
+        size_t plen;
+        int rc = ssh_recv_packet(c, &pl, &plen, 3000);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "sftp session receive ended rc=%d", rc);
+            break;
+        }
+        last_tx_us = esp_timer_get_time();
+        if (plen == 0) continue;
+        uint8_t msg = pl[0];
+        if (msg == SSH_MSG_CHANNEL_DATA) {
+            rb_t rb;
+            rb_init(&rb, pl + 1, plen - 1);
+            uint32_t recip = rb_u32(&rb);
+            const uint8_t *data;
+            size_t dlen;
+            if (!rb_bytes(&rb, &data, &dlen) || rb.err) break;
+            if (recip != 0) continue;
+            sftp_session_input(sess, data, dlen, sftp_main_send, &out);
+            uint8_t buf[16];
+            wb_t wb;
+            wb_init(&wb, buf, sizeof(buf));
+            wb_u8(&wb, SSH_MSG_CHANNEL_WINDOW_ADJUST);
+            wb_u32(&wb, c->remote_channel);
+            wb_u32(&wb, (uint32_t)dlen);
+            ssh_send_packet(c, buf, wb.len);
+        } else if (msg == SSH_MSG_CHANNEL_WINDOW_ADJUST) {
+            rb_t rb;
+            rb_init(&rb, pl + 1, plen - 1);
+            uint32_t recip = rb_u32(&rb);
+            uint32_t add = rb_u32(&rb);
+            if (!rb.err && recip == 0) {
+                c->remote_window += add;
+            }
+        } else if (msg == SSH_MSG_CHANNEL_EOF) {
+            break;
+        } else if (msg == SSH_MSG_CHANNEL_CLOSE) {
+            send_channel_simple(c, SSH_MSG_CHANNEL_CLOSE);
+            c->channel_open = false;
+            break;
+        } else if (msg == SSH_MSG_CHANNEL_REQUEST) {
+            rb_t rb;
+            rb_init(&rb, pl + 1, plen - 1);
+            rb_u32(&rb);
+            char type[64] = "";
+            rb_str_copy(&rb, type, sizeof(type));
+            uint8_t want = rb_u8(&rb);
+            if (want && !rb.err) {
+                send_channel_simple(c, SSH_MSG_CHANNEL_SUCCESS);
+            }
+        } else if (msg == SSH_MSG_GLOBAL_REQUEST) {
+            if (handle_global_request(c, pl, plen) != 0) break;
+        } else if (msg == SSH_MSG_DISCONNECT) {
+            break;
+        }
+    }
+    return 0;
+}
+
 static void ssh_send_prompt(ssh_conn_t *c, shell_ctx_t *sctx)
 {
     char prompt[220];
@@ -1512,21 +1630,37 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
         if (msg == SSH_MSG_CHANNEL_DATA) {
             rb_t rb;
             rb_init(&rb, pl + 1, plen - 1);
-            rb_u32(&rb);
+            uint32_t recip = rb_u32(&rb);
             const uint8_t *data;
             size_t dlen;
             if (!rb_bytes(&rb, &data, &dlen) || rb.err) {
                 break;
             }
-            /* replenish our window credit */
+            ssh_extra_chan_t *dst = NULL;
+            if (recip != 0) {
+                for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
+                    if (c->extra[i].used && c->extra[i].local_channel == recip) {
+                        dst = &c->extra[i];
+                        break;
+                    }
+                }
+            }
+            /* replenish our window credit on the channel the data came from */
             {
                 uint8_t buf[16];
                 wb_t wb;
                 wb_init(&wb, buf, sizeof(buf));
                 wb_u8(&wb, SSH_MSG_CHANNEL_WINDOW_ADJUST);
-                wb_u32(&wb, c->remote_channel);
+                wb_u32(&wb, dst ? dst->remote_channel : c->remote_channel);
                 wb_u32(&wb, (uint32_t)dlen);
                 ssh_send_packet(c, buf, wb.len);
+            }
+            if (recip != 0) {
+                if (dst && dst->sftp) {
+                    sftp_extra_out_t out = {.c = c, .ec = dst};
+                    sftp_session_input((sftp_session_t *)dst->sftp, data, dlen, sftp_extra_send, &out);
+                }
+                continue;
             }
             for (size_t i = 0; i < dlen && !c->exit_requested; i++) {
                 uint8_t ch = data[i];
@@ -1676,6 +1810,10 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
                 for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
                     if (c->extra[i].used && c->extra[i].local_channel == recip) {
                         send_channel_simple_to(c, c->extra[i].remote_channel, SSH_MSG_CHANNEL_CLOSE);
+                        if (c->extra[i].sftp) {
+                            sftp_session_destroy((sftp_session_t *)c->extra[i].sftp);
+                            c->extra[i].sftp = NULL;
+                        }
                         c->extra[i].used = false;
                     }
                 }
@@ -1710,6 +1848,28 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
                 if (!ec) {
                     if (want) {
                         send_channel_simple_to(c, c->remote_channel, SSH_MSG_CHANNEL_FAILURE);
+                    }
+                } else if (strcmp(type, "subsystem") == 0) {
+                    const uint8_t *name;
+                    size_t nlen;
+                    if (!rb_bytes(&rb, &name, &nlen) || rb.err) {
+                        break;
+                    }
+                    char sub[32];
+                    size_t sl = nlen < sizeof(sub) - 1 ? nlen : sizeof(sub) - 1;
+                    memcpy(sub, name, sl);
+                    sub[sl] = 0;
+                    if (strcmp(sub, "sftp") == 0) {
+                        if (want) {
+                            send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_SUCCESS);
+                        }
+                        if (ec->sftp) {
+                            sftp_session_destroy((sftp_session_t *)ec->sftp);
+                        }
+                        ec->sftp = sftp_session_create();
+                        ESP_LOGI(TAG, "SFTP subsystem started on extra channel");
+                    } else if (want) {
+                        send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_FAILURE);
                     }
                 } else if (strcmp(type, "exec") == 0) {
                     const uint8_t *cmd;
@@ -1762,6 +1922,12 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
             }
         } else if (msg == SSH_MSG_DISCONNECT) {
             return 0;
+        }
+    }
+    for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
+        if (c->extra[i].sftp) {
+            sftp_session_destroy((sftp_session_t *)c->extra[i].sftp);
+            c->extra[i].sftp = NULL;
         }
     }
     ssh_finish_session(c, 0);
@@ -1891,6 +2057,45 @@ static int ssh_connection_loop(ssh_conn_t *c)
                 exit_code = rc < 0 ? (uint32_t)(-rc) : (uint32_t)rc;
                 ssh_finish_session(c, exit_code);
                 return 0;
+            } else if (strcmp(type, "subsystem") == 0) {
+                const uint8_t *name;
+                size_t nlen;
+                if (!rb_bytes(&rb, &name, &nlen) || rb.err) {
+                    break;
+                }
+                char sub[32];
+                size_t sl = nlen < sizeof(sub) - 1 ? nlen : sizeof(sub) - 1;
+                memcpy(sub, name, sl);
+                sub[sl] = 0;
+                if (strcmp(sub, "sftp") == 0) {
+                    if (want) {
+                        uint8_t buf[8];
+                        wb_t wb;
+                        wb_init(&wb, buf, sizeof(buf));
+                        wb_u8(&wb, SSH_MSG_CHANNEL_SUCCESS);
+                        wb_u32(&wb, c->remote_channel);
+                        if (ssh_send_packet(c, buf, wb.len) != 0) {
+                            break;
+                        }
+                    }
+                    sftp_session_t *sess = sftp_session_create();
+                    if (!sess) {
+                        break;
+                    }
+                    ESP_LOGI(TAG, "SFTP subsystem started");
+                    c->shell_active = true;
+                    sftp_loop(c, sess);
+                    sftp_session_destroy(sess);
+                    c->shell_active = false;
+                    return 0;
+                } else if (want) {
+                    uint8_t buf[8];
+                    wb_t wb;
+                    wb_init(&wb, buf, sizeof(buf));
+                    wb_u8(&wb, SSH_MSG_CHANNEL_FAILURE);
+                    wb_u32(&wb, c->remote_channel);
+                    ssh_send_packet(c, buf, wb.len);
+                }
             } else if (strcmp(type, "window-change") == 0) {
                 if (want) {
                     uint8_t buf[8];
@@ -1944,16 +2149,35 @@ static int ssh_connection_loop(ssh_conn_t *c)
     return 0;
 }
 
-static void handle_client(int fd)
+static int client_count(void)
 {
+    int n = 0;
+    portENTER_CRITICAL(&s_clients_mux);
+    for (int i = 0; i < SSH_MAX_CLIENTS; i++) {
+        if (s_clients[i].used) n++;
+    }
+    portEXIT_CRITICAL(&s_clients_mux);
+    return n;
+}
+
+static void ssh_client_task(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
     ssh_conn_t *c = calloc(1, sizeof(ssh_conn_t));
     if (!c) {
         ESP_LOGE(TAG, "out of memory for ssh connection");
-        return;
+        goto done;
     }
     c->fd = fd;
     ESP_LOGI(TAG, "client connected");
-    if (ssh_do_handshake(c) == 0) {
+    if (s_kex_lock) {
+        xSemaphoreTake(s_kex_lock, portMAX_DELAY);
+    }
+    int hs = ssh_do_handshake(c);
+    if (s_kex_lock) {
+        xSemaphoreGive(s_kex_lock);
+    }
+    if (hs == 0) {
         if (ssh_do_auth(c) == 0) {
             ssh_connection_loop(c);
         }
@@ -1962,6 +2186,19 @@ static void handle_client(int fd)
     cipher_reset(&c->rx);
     free(c);
     ESP_LOGI(TAG, "client disconnected");
+done:
+    shutdown(fd, SHUT_RDWR);
+    close(fd);
+    portENTER_CRITICAL(&s_clients_mux);
+    for (int i = 0; i < SSH_MAX_CLIENTS; i++) {
+        if (s_clients[i].used && s_clients[i].fd == fd) {
+            s_clients[i].used = false;
+            s_clients[i].fd = -1;
+            s_clients[i].task = NULL;
+        }
+    }
+    portEXIT_CRITICAL(&s_clients_mux);
+    vTaskDelete(NULL);
 }
 
 static void ssh_task(void *arg)
@@ -1986,7 +2223,24 @@ static void ssh_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
-        s_client_fd = cfd;
+        int slot = -1;
+        portENTER_CRITICAL(&s_clients_mux);
+        for (int i = 0; i < SSH_MAX_CLIENTS; i++) {
+            if (!s_clients[i].used) {
+                s_clients[i].used = true;
+                s_clients[i].fd = cfd;
+                s_clients[i].task = NULL;
+                slot = i;
+                break;
+            }
+        }
+        portEXIT_CRITICAL(&s_clients_mux);
+        if (slot < 0) {
+            ESP_LOGW(TAG, "too many SSH clients, rejecting connection");
+            shutdown(cfd, SHUT_RDWR);
+            close(cfd);
+            continue;
+        }
         int one = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
@@ -1995,10 +2249,22 @@ static void ssh_task(void *arg)
         struct timeval sndto = {1, 0};
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sndto, sizeof(sndto));
         ESP_LOGI(TAG, "connection from %s", inet_ntoa(addr.sin_addr));
-        handle_client(cfd);
-        s_client_fd = -1;
-        shutdown(cfd, SHUT_RDWR);
-        close(cfd);
+        TaskHandle_t th = NULL;
+        if (xTaskCreate(ssh_client_task, "sshcli", 20480, (void *)(intptr_t)cfd, 5, &th) != pdPASS) {
+            ESP_LOGE(TAG, "cannot create ssh client task");
+            portENTER_CRITICAL(&s_clients_mux);
+            s_clients[slot].used = false;
+            s_clients[slot].fd = -1;
+            portEXIT_CRITICAL(&s_clients_mux);
+            shutdown(cfd, SHUT_RDWR);
+            close(cfd);
+            continue;
+        }
+        portENTER_CRITICAL(&s_clients_mux);
+        if (s_clients[slot].used) {
+            s_clients[slot].task = th;
+        }
+        portEXIT_CRITICAL(&s_clients_mux);
     }
     close(s_listen_fd);
     s_listen_fd = -1;
@@ -2030,11 +2296,21 @@ static esp_err_t ssh_svc_start(void)
         close(fd);
         return ESP_FAIL;
     }
-    if (listen(fd, 2) != 0) {
+    if (listen(fd, 4) != 0) {
         ESP_LOGE(TAG, "listen failed errno=%d", errno);
         close(fd);
         return ESP_FAIL;
     }
+    if (!s_kex_lock) {
+        s_kex_lock = xSemaphoreCreateMutex();
+    }
+    portENTER_CRITICAL(&s_clients_mux);
+    for (int i = 0; i < SSH_MAX_CLIENTS; i++) {
+        s_clients[i].used = false;
+        s_clients[i].fd = -1;
+        s_clients[i].task = NULL;
+    }
+    portEXIT_CRITICAL(&s_clients_mux);
     s_listen_fd = fd;
     s_stop = false;
     s_running = true;
@@ -2054,19 +2330,26 @@ static esp_err_t ssh_svc_stop(void)
         return ESP_OK;
     }
     s_stop = true;
-    bool self = (s_task && xTaskGetCurrentTaskHandle() == s_task);
-    int cfd = s_client_fd;
-    if (cfd >= 0) {
-        shutdown(cfd, SHUT_RDWR);
-    }
-    if (self) {
-        /* called from the SSH shell itself: task will exit after command returns */
-        return ESP_OK;
-    }
+    TaskHandle_t cur = xTaskGetCurrentTaskHandle();
+    bool self = false;
     if (s_listen_fd >= 0) {
         shutdown(s_listen_fd, SHUT_RDWR);
     }
-    for (int i = 0; i < 40 && s_running; i++) {
+    portENTER_CRITICAL(&s_clients_mux);
+    for (int i = 0; i < SSH_MAX_CLIENTS; i++) {
+        if (s_clients[i].used) {
+            if (s_clients[i].task == cur) {
+                self = true;
+            }
+            shutdown(s_clients[i].fd, SHUT_RDWR);
+        }
+    }
+    portEXIT_CRITICAL(&s_clients_mux);
+    if (self) {
+        /* called from an SSH session: remaining tasks will exit after current command */
+        return ESP_OK;
+    }
+    for (int i = 0; i < 60 && (s_running || client_count() > 0); i++) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
     return ESP_OK;

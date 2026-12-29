@@ -17,7 +17,7 @@ ESP32-S3 固件内置自研轻量 SSH-2 服务端（端口 22），支持交互�
 | 主机指纹 | `SHA256:device-host-key-fingerprint` |
 | 认证方式 | 仅密码（password） |
 | 加密算法 | kex `curve25519-sha256`、cipher `aes128-ctr`、mac `hmac-sha2-256`、压缩 `none` |
-| 会话 | 单连接单会话：支持 pty/交互 shell、exec、窗口调整；不支持 sftp/scp/端口转发/多路复用 |
+| 会话 | 每连接一个主会话：支持 pty/交互 shell、exec、窗口调整，附加 4 个 exec 通道与 SFTP 子系统；**最多 3 个客户端并发连接**；不支持端口转发/多路复用 |
 
 > 修改密码：登录后在 shell 里执行 `passwd 新密码`（至少 4 位），或串口控制台执行同命令。
 
@@ -82,13 +82,35 @@ $py = "<python>"
 & $py src\tools\ssh_exec.py 192.168.1.50 admin esp32s3 "version" "svc list" "app list"
 ```
 
+### 1.4b SFTP 文件传输（FinalShell / WinSCP / FileZilla / `sftp` / paramiko）
+
+- 固件实现 SFTP v3 子系统（`subsystem sftp`）：FinalShell 等客户端连上后在文件面板直接拖拽上传/下载即可；命令行可用 OpenSSH `sftp admin@192.168.1.50`（`ls`/`cd`/`get`/`put`/`mkdir`/`rm`/`rmdir`/`rename`）
+- 虚拟根 `/` 列出 `apps/`（`/apps`，7MB）与 `storage/`（`/storage`，1MB），所有操作限制在这两个目录内；文件大小受各自 LittleFS 分区剩余空间限制
+- 支持：列目录、stat/lstat、readdir、上传/下载（分块读写，单次读 ≤16KB）、创建/删除文件与空目录、重命名；最多 12 个并发句柄、3 个并发 SSH 客户端（可同时开 shell + SFTP）
+- paramiko 示例：
+
+```python
+import paramiko
+t = paramiko.Transport(("192.168.1.50", 22)); t.connect(username="admin", password="esp32s3")
+sftp = paramiko.SFTPClient.from_transport(t)
+print(sftp.listdir("/"), sftp.listdir("/storage"))
+sftp.put("local.bin", "/storage/local.bin")
+sftp.get("/storage/local.bin", "downloaded.bin")
+sftp.mkdir("/storage/dir1"); sftp.rename("/storage/dir1", "/storage/dir2")
+sftp.remove("/storage/local.bin"); sftp.rmdir("/storage/dir2")
+sftp.close(); t.close()
+```
+
+- Windows 命令行也可用 `espman.py`（走设备网页 API，无需 SFTP 客户端）：`espman.py ls /storage`、`espman.py put local.bin /storage/local.bin`、`espman.py get /storage/local.bin local.bin`
+- 网页文件管理：浏览器打开 `http://192.168.1.50/files`，可浏览 `/storage` `/apps`、拖拽上传、下载、新建目录、删除
+
 ### 1.5 交互式 shell 操作
 
 - 提示符为 `<用户>@esp32s3:<当前目录>> `，显示完整绝对路径并随 `cd` 实时变化（SSH 新连接默认 `/`）：`admin@esp32s3:/> ` → `cd /apps` → `admin@esp32s3:/apps> ` → `cd webpanel` → `admin@esp32s3:/apps/webpanel> `；串口控制台仍为静态 `esp32s3> `
 - 支持退格（Backspace/0x7f）、Ctrl-C 取消当前行
 - 退出：输入 `exit` 或 `logout`，或按 Ctrl-D（空行时）；服务端发送 exit-status/EOF/CLOSE
 - `reboot` 会立刻重启（连接断开，约 10 秒后再连）
-- 同一时刻只服务一个 SSH 客户端；exec 模式执行完一条命令后连接关闭
+- 最多 3 个 SSH 客户端同时连接（互不阻塞，可各自跑 shell/exec/SFTP，命令执行仍全局串行）；exec 模式执行完一条命令后连接关闭
 - **附加通道（FinalShell 等客户端的服务器监控）**：交互 shell 运行期间，同一连接上允许再打开最多 4 个 `session` 通道并执行 `exec` 命令（输出/退出码/EOF/CLOSE 独立返回），主 shell 不受影响
 - 空闲保活：交互 shell 空闲约 10 秒时服务端会自动发送 SSH_MSG_IGNORE 保活包，避免路由器/NAT/WiFi 空闲超时断开；如仍断开可在客户端加 `ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 admin@<ip>`，并查看设备 `dmesg` 中 `ssh: shell session receive ended rc=...` 定位原因
 - 登录身份决定权限：`admin` 可用全部命令；`user` 只能执行查询/只读类命令（见 §2.7b），越权会返回 `permission denied (admin only)`（exit-status 126）；串口控制台默认 `admin`

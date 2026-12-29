@@ -74,6 +74,10 @@ esp32s3-platform/
 
 ## 3. 功能总览
 
+### 3.0 设备网页文件管理
+- 浏览器 `http://<ip>/files`：拖拽/选择上传（≤4MB/文件）、下载、新建目录、删除、目录导航
+- 仅允许 `/`（虚拟根）、`/storage`、`/apps` 路径；`/api/fs/upload` 为 POST 原始请求体 + `?path=/storage/xxx`
+
 ### 3.1 Shell（串口与 SSH 共用命令表）
 `help version free ps reboot uptime loglevel dmesg time wifi ping gpio i2c pwd cd ls cat echo write mv rm mkdir clear df nvs svc passwd ssh user ota pkg app mqtt`
 
@@ -83,13 +87,16 @@ esp32s3-platform/
 
 ### 3.3 网络与网页
 - STA 自动重连；无凭据或失败 8 次后自动开配网 AP；`wifi connect <ssid> [pass]` 保存并连接
-- 设备网页 `http://<ip>/`（状态 / WiFi 配网）与 `http://<ip>/store`（应用商店：更新索引/安装/卸载）
+- 设备网页 `http://<ip>/`（状态 / WiFi 配网）与 `http://<ip>/store`（应用商店：更新索引/安装/卸载）、`http://<ip>/files`（网页文件管理：浏览/上传/下载/新建目录/删除，仅限 `/storage` `/apps`）
 - REST API：`/api/status`、`/api/wifi`、`/api/store`、`/api/pkg/update|install|remove`、`/api/ota?url=...`
+- 文件 REST API：`/api/fs/list?path=`、`/api/fs/download?path=`、`/api/fs/upload?path=`（POST 原始字节，≤4MB）、`/api/fs/mkdir?path=`、`/api/fs/remove?path=`（POST）
 
 ### 3.4 SSH-2 服务端（自写最小实现）
 - 算法：`curve25519-sha256`、`ecdsa-sha2-nistp256` 主机密钥（首次生成存 NVS）、`aes128-ctr` + `hmac-sha2-256`、密码认证
 - **多用户与用户名校验**：登录时校验用户名+密码（默认管理员 `admin`/`esp32s3`，最多 8 个用户，角色 `admin`/`user`）；`user list|add|del|passwd` 管理用户；`passwd <new>` 修改当前用户密码；`user` 角色仅可执行只读/查询类命令（`reboot/pkg/ota/svc/nvs/mqtt/gpio set/i2c write/wifi connect/app run` 等仅 admin），串口控制台默认 admin
-- 支持 pty/交互 shell（本地回显/退格/Ctrl-C/Ctrl-D/exit、`cd`/`pwd` 等 Linux 风格文件命令）、exec、exit-status；单连接单主会话，交互 shell 期间兼容客户端监控的额外 4 个 exec 通道（FinalShell 等）；空闲 10s 自动 SSH_MSG_IGNORE 保活；已通过 paramiko 5.1、OpenSSH 9.5 验证
+- 支持 pty/交互 shell（本地回显/退格/Ctrl-C/Ctrl-D/exit、`cd`/`pwd` 等 Linux 风格文件命令）、exec、exit-status；**最多 3 个客户端并发**（各自任务 20KB 栈），交互 shell 期间兼容客户端监控的额外 4 个 exec 通道（FinalShell 等）；空闲 10s 自动 SSH_MSG_IGNORE 保活；已通过 paramiko 5.1、OpenSSH 9.5 验证
+- **SFTP v3 子系统**：主会话或同连接附加通道均可 `subsystem sftp`（FinalShell/WinSCP/FileZilla/`sftp`/paramiko 原生拖拽上传下载）；支持 OPEN/READ/WRITE/CLOSE/STAT/LSTAT/FSTAT/OPENDIR/READDIR/MKDIR/RMDIR/REMOVE/RENAME/REALPATH，虚拟根 `/` 列 `apps/ storage/`，路径限制在 `/storage` `/apps`；12 个并发句柄、单次 READ ≤16KB
+- Windows 管理端 `src/tools/espman.py` 新增文件命令：`ls [path]`、`get <remote> [local]`、`put <local> [remote]`、`mkdir <path>`、`rm <path>`
 
 ### 3.5 存储 / 分区（16MB）
 

@@ -90,8 +90,8 @@ apps      data spiffs  0x900000  0x700000 (7M, LittleFS 挂 /apps)
 | auth | 多用户账号表（NVS ns `auth` key `users` blob 536B：magic `AUTH`/version + 8×{used,role,name[16],salt16,hash32}）；`auth_check(user,pw,&role)` 校验用户名+密码；首次无表时创建 admin（优先迁移旧 `ssh/pass` blob 的 salt/hash，否则 admin/esp32s3）；`user` 命令（仅 admin）list/add/del/passwd；`passwd <new>` 改当前用户密码（ctx->username）；`auth_init()` 由 ssh_init 调用 | 串口 REPL 用 esp_console，新 REPL 会自动注册内建 help → 先 `esp_console_deregister_help_command()` 再注册我们的 help；REPL task stack 12288 |
 | svc | 服务注册/启停/自启（NVS ns `svc` key=服务名 u8） | `is_running` 回调必须反映“服务已启动”，不能返回初始化标志（曾导致 appd 启动被跳过） |
 | netcfg | WiFi STA/AP、NVS ns `wifi`（ssid/pass/ap_force）、监督任务重连/失败8次开 AP、扫描 | 默认 STA 连接成功且非 forced 时关闭 AP；AP SSID `ESP32S3-XXXX`（MAC后2字节），开放无密码，192.168.4.1 |
-| web | esp_http_server :80；`/`、`/store`、`/api/status`、`/api/wifi`、`/api/store`、`/api/pkg/update|install|remove`、`/api/ota` | httpd stack 16384；`/api/status` 含 version/uptime/heap/ota/wifi/services |
-| ssh | 自写 SSH-2：X25519、ECDSA P-256 hostkey、aes128-ctr+hmac-sha2-256、password、单 session（pty-req/shell/exec/exit-status） | 任务栈 20480；算法见 §7 |
+| web | esp_http_server :80；`/`、`/store`、`/files`（网页文件管理）、`/api/status`、`/api/wifi`、`/api/store`、`/api/pkg/update|install|remove`、`/api/ota`、`/api/fs/list|download|upload|mkdir|remove` | httpd stack 16384；`max_uri_handlers=24`；fs API 仅允许 `/` `/storage` `/apps`，upload 为 POST 原始 body ≤4MB；`/api/status` 含 version/uptime/heap/ota/wifi/services |
+| ssh | 自写 SSH-2：X25519、ECDSA P-256 hostkey、aes128-ctr+hmac-sha2-256、password、每连接主 session（pty-req/shell/exec）+ 附加 4 exec 通道 + SFTP v3 子系统；最多 3 客户端并发 | `sftp_server.c/h`（`subsystem sftp`，虚拟根 `/`→apps/storage，12 句柄，READ/WRITE ≤16KB）；每客户端任务栈 20480；`s_kex_lock` 保护握手；算法见 §7 |
 | appstore | `.espkg` 解析/验签/解包、`pkg` 命令、仓库 HTTP 客户端（index 缓存 `/storage/repo_index.json`） | 包下载临时文件 `/apps/.pkg.tmp`；安装到 `/apps/<name>/`；超时/大小限制 2MB；使用 cJSON |
 | ed25519 | TweetNaCl（公版）Ed25519 验签封装 | `crypto_sign_open(m, ...)` 会往 m 写 `n=64+len` 字节：**m 必须分配 64+len+1**；randombytes 用 esp_fill_random |
 | board | 共享 I2C 总线（I2C_NUM_0 SDA41 SCL42），命令与 wasmrt 共用 | 避免重复创建总线冲突 |
@@ -145,6 +145,8 @@ payload: 重复 [u16 type(0=file,1=dir) | u16 path_len | u32 data_len | path(byt
 - **终端换行 CRLF**：SSH 端 pty 是 raw 模式，命令输出若只有 \\n 不会回到行首（FinalShell 里表现为下一行提示符右移）。SSH 输出路径（\ssh_ctx_write\ / \ssh_extra_write\）统一经 \ssh_convert_crlf\ 把 \\n 转成 \\r\\n（已有 \\r 不重复加）；新增输出回调务必走文本转换
 - **交互 shell 期间的附加 channel（FinalShell 服务器监控兼容）**：`ssh_conn_t.extra[4]`（local id=slot+1），shell 循环内处理 `SSH_MSG_CHANNEL_OPEN`（session→OPEN_CONFIRMATION，否则 OPEN_FAILURE）、按 recipient 分发的 WINDOW_ADJUST/EOF/CLOSE/REQUEST；附加 channel 的 `exec` 用 `ssh_extra_ctx_t`（独立 remote_channel/window/maxpacket）+ `ssh_extra_write` 同步执行 `shell_exec_line`，回 exit-status/EOF/CLOSE 后释放槽位；主 channel 的 EOF/CLOSE 行为不变
 - 调试：`src/tools/ssh_test.py`（paramiko 全流程）、`src/tools/ssh_exec.py <host> <user> <pass> <cmd>...`、`ssh_reboot.py`；串口侧用 `serial_monitor.py` 抓 `ssh:` 日志
+- **多客户端**：`SSH_MAX_CLIENTS 3`，每个连接独立任务 `ssh_client_task`（栈 20KB，`ssh_client_ctx_t` 内含自己 socket/加密上下文/主 channel/附加 channel/SFTP 状态）；握手阶段用全局 `s_kex_lock` 串行（hostkey 持久化/密钥交换不并发），会话阶段并行；`ssh_svc_stop` 关闭所有 client fd；sftp 主通道 `sftp_loop`（`recv` 回调 = 主 channel 数据，`send` = 主 channel 数据），附加通道 SFTP 在交互 shell 循环里用 `sftp_extra_send` 写回对应 recipient
+- **SFTP v3 易错点**（`sftp_server.c`）：除 `SSH_FXP_INIT`（无 reqid）与 `VERSION` 外，**所有响应 body 首字段必须是 u32 request-id**——包括 `SSH_FXP_DATA`（`reqid + string(data)`，**绝对没有 handle 字段**！曾多塞 handle 导致 paramiko 每次只能读 4 字节、不断 +4 偏移重发 READ 看似挂起）、`SSH_FXP_NAME`（reqid + count + entries...，虚拟根和真实目录两个分支都要加 reqid）、`SSH_FXP_HANDLE/STATUS/ATTRS`。读写请求 body：`reqid + string(handle) + u64 offset + [len]`；handle 用 4 字节大端 id。测试脚本 `sftp_test.py`（并发 shell+SFTP、100KB 上传/下载校验、rename、rmdir）。Web 文件 API 已在 `web_server.c`（`fs_path_ok` 禁止 `..` 且仅 `/storage` `/apps`；upload 先写再返回 JSON；download 用 chunk 发送带 Content-Disposition）
 
 ## 8. WAMR 运行时细节（`components/wasmrt/wasmrt.c`）
 
@@ -203,5 +205,6 @@ payload: 重复 [u16 type(0=file,1=dir) | u16 path_len | u32 data_len | path(byt
 ## 11. 当前状态与后续方向
 
 - 已完成并实测：Phase 0（备份/环境）、1（串口 CLI/服务/WiFi/网页/LittleFS/SNTP/GPIO/I2C/NVS）、2（SSH-2）、3 核心（WAMR+host API+autostart+MQTT）、4（`.espkg`+Ed25519+商店+网页商店）、5 部分（espman CLI/GUI、OTA、dmesg、MQTT 测试 broker）
-- 未完成/可选：WASI 文件系统预打开替代方案；更多示例 app（WASM Web 面板/MQTT 桥/定时任务）；WASM 应用并发与资源配额；商店页展示运行状态；GUI 打包 exe；OTA 版本号对比与回滚；SSH 防爆破/HTTPS/索引签名
+- 最新完成：SSH 多客户端并发（3）、附加 exec 通道、CRLF/动态 prompt、`cd/pwd/ls`；**SFTP v3 子系统**（FinalShell/WinSCP/paramiko 上传下载，实测 100KB 校验/rename/rmdir 通过）；**网页文件管理 `/files` + `/api/fs/*`**；`espman.py ls/get/put/mkdir/rm`
+- 未完成/可选：WASI 文件系统预打开替代方案；更多示例 app（WASM Web 面板/MQTT 桥/定时任务）；WASM 应用并发与资源配额；商店页展示运行状态；GUI 打包 exe；OTA 版本号对比与回滚；SSH 防爆破/HTTPS/索引签名；Web 文件接口/API 目前无认证（仅限局域网，按需加 HTTP 认证）
 - 注意：`backups/README.md` 记录了原小智 Flash 的恢复命令（`esptool write_flash 0x0 backups\local_backup.bin`）
