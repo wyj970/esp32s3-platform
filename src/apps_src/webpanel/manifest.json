@@ -1,0 +1,10 @@
+{
+  "name": "webpanel",
+  "version": "1.0.0",
+  "description": "示例网页面板应用（静态资源）",
+  "author": "esp32s3-platform",
+  "entry": "",
+  "permissions": ["fs", "web"],
+  "autostart": false,
+  "web": true
+}

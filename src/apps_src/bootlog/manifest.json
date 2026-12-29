@@ -1,0 +1,10 @@
+{
+  "name": "bootlog",
+  "version": "1.0.0",
+  "description": "autostart 自启示例：开机打印日志并累计启动次数",
+  "author": "esp32s3-platform",
+  "entry": "app.wasm",
+  "permissions": ["fs", "log"],
+  "autostart": true,
+  "web": false
+}

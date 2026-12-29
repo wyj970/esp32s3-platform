@@ -1,0 +1,13 @@
+# ESP-IDF build artifacts
+src/firmware/build/
+src/firmware/sdkconfig.old
+
+# Python caches
+__pycache__/
+*.pyc
+
+# local private signing key (demo key stays on disk, not in git)
+store/keys/
+
+# runtime logs / broker logs
+backups/*.log

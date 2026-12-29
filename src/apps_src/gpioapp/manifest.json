@@ -1,0 +1,10 @@
+﻿{
+  "name": "gpioapp",
+  "version": "1.1.0",
+  "description": "WASM 示例：GPIO 闪烁 + KV 计数 + I2C + HTTP 拉取 + MQTT 发布",
+  "author": "esp32s3-platform",
+  "entry": "app.wasm",
+  "permissions": ["gpio", "i2c", "net", "mqtt", "fs", "log"],
+  "autostart": false,
+  "web": false
+}

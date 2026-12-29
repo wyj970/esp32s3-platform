@@ -1,0 +1,77 @@
+{
+  "name": "ESP32-S3 Store",
+  "updated": "2026-12-29",
+  "packages": [
+    {
+      "name": "bootlog",
+      "version": "1.0.0",
+      "description": "autostart 自启示例：开机打印日志并累计启动次数",
+      "author": "esp32s3-platform",
+      "file": "packages/bootlog-1.0.0.espkg",
+      "sha256": "6c21acc41405149ca0c55cd958ff50ef483a822dd167b156110de75dd17ac384",
+      "size": 5202,
+      "permissions": [
+        "fs",
+        "log"
+      ],
+      "autostart": true,
+      "web": false,
+      "entry": "app.wasm",
+      "signed": true
+    },
+    {
+      "name": "gpioapp",
+      "version": "1.1.0",
+      "description": "WASM 示例：GPIO 闪烁 + KV 计数 + I2C + HTTP 拉取 + MQTT 发布",
+      "author": "esp32s3-platform",
+      "file": "packages/gpioapp-1.1.0.espkg",
+      "sha256": "eb60b794cbd8e45cc6cdb66ee6ec790cc50ff01650455b6d87cfb2755b553e11",
+      "size": 16400,
+      "permissions": [
+        "gpio",
+        "i2c",
+        "net",
+        "mqtt",
+        "fs",
+        "log"
+      ],
+      "autostart": false,
+      "web": false,
+      "entry": "app.wasm",
+      "signed": true
+    },
+    {
+      "name": "wasiapp",
+      "version": "1.0.0",
+      "description": "WASI libc 示例：_start + printf 输出（WASI 文件预打开受 port 限制，存储请用 host KV API）",
+      "author": "esp32s3-platform",
+      "file": "packages/wasiapp-1.0.0.espkg",
+      "sha256": "8d2b0b9ed8a65781073e470d217b3d49816abc84d8c135ff934bdd93e59e6f75",
+      "size": 708290,
+      "permissions": [
+        "log"
+      ],
+      "autostart": false,
+      "web": false,
+      "entry": "app.wasm",
+      "signed": true
+    },
+    {
+      "name": "webpanel",
+      "version": "1.0.0",
+      "description": "示例网页面板应用（静态资源）",
+      "author": "esp32s3-platform",
+      "file": "packages/webpanel-1.0.0.espkg",
+      "sha256": "5021514cd806c6fb8500ea9d932f15291857751baced0973ac1dda88e6510a95",
+      "size": 792,
+      "permissions": [
+        "fs",
+        "web"
+      ],
+      "autostart": false,
+      "web": true,
+      "entry": "",
+      "signed": true
+    }
+  ]
+}

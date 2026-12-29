@@ -1,0 +1,10 @@
+{
+  "name": "wasiapp",
+  "version": "1.0.0",
+  "description": "WASI libc 示例：_start + printf 输出（WASI 文件预打开受 port 限制，存储请用 host KV API）",
+  "author": "esp32s3-platform",
+  "entry": "app.wasm",
+  "permissions": ["log"],
+  "autostart": false,
+  "web": false
+}
