@@ -1878,7 +1878,7 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
                         ec->used = false;
                         break;
                     }
-                    char cmdbuf[256];
+                    char cmdbuf[1024];
                     size_t cl = cmdlen < sizeof(cmdbuf) - 1 ? cmdlen : sizeof(cmdbuf) - 1;
                     memcpy(cmdbuf, cmd, cl);
                     cmdbuf[cl] = 0;
@@ -1892,7 +1892,7 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
                         .maxpacket = ec->remote_maxpacket,
                     };
                     shell_ctx_t ectx = {
-                        .write = ssh_extra_write,
+                        .write = ssh_extra_write_raw,
                         .user = &out,
                         .is_ssh = true,
                         .username = c->username,
@@ -1939,7 +1939,7 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
 static int ssh_connection_loop(ssh_conn_t *c)
 {
     shell_ctx_t sctx = {
-        .write = ssh_ctx_write,
+        .write = ssh_ctx_write_raw,
         .user = c,
         .is_ssh = true,
         .username = c->username,
@@ -1988,6 +1988,48 @@ static int ssh_connection_loop(ssh_conn_t *c)
                 if (ssh_send_packet(c, buf, wb.len) != 0) {
                     break;
                 }
+            } else if (strcmp(type, "session") == 0) {
+                /* extra session channel opened before shell (FinalShell SFTP etc.) */
+                int slot = -1;
+                for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
+                    if (!c->extra[i].used) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot >= 0) {
+                    ssh_extra_chan_t *ec = &c->extra[slot];
+                    memset(ec, 0, sizeof(*ec));
+                    ec->used = true;
+                    ec->local_channel = (uint32_t)(slot + 1);
+                    ec->remote_channel = sender;
+                    ec->remote_window = init_win;
+                    ec->remote_maxpacket = maxpkt ? maxpkt : 4096;
+                    if (ec->remote_maxpacket > 16384) {
+                        ec->remote_maxpacket = 16384;
+                    }
+                    uint8_t obuf[64];
+                    wb_t owb;
+                    wb_init(&owb, obuf, sizeof(obuf));
+                    wb_u8(&owb, SSH_MSG_CHANNEL_OPEN_CONFIRMATION);
+                    wb_u32(&owb, sender);
+                    wb_u32(&owb, ec->local_channel);
+                    wb_u32(&owb, 0x40000);
+                    wb_u32(&owb, 4096);
+                    if (owb.err || ssh_send_packet(c, obuf, owb.len) != 0) {
+                        break;
+                    }
+                } else {
+                    uint8_t buf[160];
+                    wb_t wb;
+                    wb_init(&wb, buf, sizeof(buf));
+                    wb_u8(&wb, SSH_MSG_CHANNEL_OPEN_FAILURE);
+                    wb_u32(&wb, sender);
+                    wb_u32(&wb, 4);
+                    wb_cstr(&wb, "too many channels");
+                    wb_cstr(&wb, "");
+                    ssh_send_packet(c, buf, wb.len);
+                }
             } else {
                 uint8_t buf[160];
                 wb_t wb;
@@ -2006,9 +2048,93 @@ static int ssh_connection_loop(ssh_conn_t *c)
             char type[64] = "";
             rb_str_copy(&rb, type, sizeof(type));
             uint8_t want = rb_u8(&rb);
-            (void)recip;
             if (rb.err) {
                 break;
+            }
+            if (recip != 0) {
+                ssh_extra_chan_t *ec = NULL;
+                for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
+                    if (c->extra[i].used && c->extra[i].local_channel == recip) {
+                        ec = &c->extra[i];
+                        break;
+                    }
+                }
+                if (!ec) {
+                    if (want) {
+                        uint8_t buf[8];
+                        wb_t wb;
+                        wb_init(&wb, buf, sizeof(buf));
+                        wb_u8(&wb, SSH_MSG_CHANNEL_FAILURE);
+                        wb_u32(&wb, c->remote_channel);
+                        ssh_send_packet(c, buf, wb.len);
+                    }
+                    continue;
+                }
+                if (strcmp(type, "subsystem") == 0) {
+                    const uint8_t *name;
+                    size_t nlen;
+                    if (!rb_bytes(&rb, &name, &nlen) || rb.err) {
+                        break;
+                    }
+                    char sub[32];
+                    size_t sl = nlen < sizeof(sub) - 1 ? nlen : sizeof(sub) - 1;
+                    memcpy(sub, name, sl);
+                    sub[sl] = 0;
+                    if (strcmp(sub, "sftp") == 0) {
+                        if (want) {
+                            send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_SUCCESS);
+                        }
+                        if (ec->sftp) {
+                            sftp_session_destroy((sftp_session_t *)ec->sftp);
+                        }
+                        ec->sftp = sftp_session_create();
+                        ESP_LOGI(TAG, "SFTP subsystem started on extra channel %u (pre-shell)",
+                                 (unsigned)ec->local_channel);
+                    } else if (want) {
+                        send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_FAILURE);
+                    }
+                } else if (strcmp(type, "exec") == 0) {
+                    const uint8_t *cmd;
+                    size_t cmdlen;
+                    if (!rb_bytes(&rb, &cmd, &cmdlen) || rb.err) {
+                        break;
+                    }
+                    char cmdbuf[1024];
+                    size_t cl = cmdlen < sizeof(cmdbuf) - 1 ? cmdlen : sizeof(cmdbuf) - 1;
+                    memcpy(cmdbuf, cmd, cl);
+                    cmdbuf[cl] = 0;
+                    if (want) {
+                        send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_SUCCESS);
+                    }
+                    ssh_extra_ctx_t out = {
+                        .c = c,
+                        .remote_channel = ec->remote_channel,
+                        .window = ec->remote_window,
+                        .maxpacket = ec->remote_maxpacket,
+                    };
+                    shell_ctx_t ectx = {
+                        .write = ssh_extra_write_raw,
+                        .user = &out,
+                        .is_ssh = true,
+                        .username = c->username,
+                        .role = c->role,
+                    };
+                    strlcpy(ectx.cwd, "/", sizeof(ectx.cwd));
+                    int rc = shell_exec_line(&ectx, cmdbuf);
+                    uint32_t code = rc < 0 ? (uint32_t)(-rc) : (uint32_t)rc;
+                    send_exit_status_to(c, ec->remote_channel, code);
+                    send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_EOF);
+                    send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_CLOSE);
+                    ec->used = false;
+                } else if (strcmp(type, "env") == 0 || strcmp(type, "pty-req") == 0 ||
+                           strcmp(type, "window-change") == 0 || strcmp(type, "signal") == 0) {
+                    if (want) {
+                        send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_SUCCESS);
+                    }
+                } else if (want) {
+                    send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_FAILURE);
+                }
+                continue;
             }
             if (strcmp(type, "pty-req") == 0) {
                 c->pty = true;
@@ -2039,7 +2165,7 @@ static int ssh_connection_loop(ssh_conn_t *c)
                 if (!rb_bytes(&rb, &cmd, &cmdlen) || rb.err) {
                     break;
                 }
-                char cmdbuf[256];
+                char cmdbuf[1024];
                 size_t cl = cmdlen < sizeof(cmdbuf) - 1 ? cmdlen : sizeof(cmdbuf) - 1;
                 memcpy(cmdbuf, cmd, cl);
                 cmdbuf[cl] = 0;
@@ -2127,14 +2253,38 @@ static int ssh_connection_loop(ssh_conn_t *c)
         } else if (msg == SSH_MSG_CHANNEL_WINDOW_ADJUST) {
             rb_t rb;
             rb_init(&rb, pl + 1, plen - 1);
-            rb_u32(&rb);
+            uint32_t recip = rb_u32(&rb);
             uint32_t add = rb_u32(&rb);
             if (!rb.err) {
-                c->remote_window += add;
+                if (recip == 0) {
+                    c->remote_window += add;
+                } else {
+                    for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
+                        if (c->extra[i].used && c->extra[i].local_channel == recip) {
+                            c->extra[i].remote_window += add;
+                        }
+                    }
+                }
             }
         } else if (msg == SSH_MSG_CHANNEL_CLOSE) {
-            send_channel_simple(c, SSH_MSG_CHANNEL_CLOSE);
-            break;
+            rb_t rb;
+            rb_init(&rb, pl + 1, plen - 1);
+            uint32_t recip = rb_u32(&rb);
+            if (!rb.err && recip != 0) {
+                for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
+                    if (c->extra[i].used && c->extra[i].local_channel == recip) {
+                        send_channel_simple_to(c, c->extra[i].remote_channel, SSH_MSG_CHANNEL_CLOSE);
+                        if (c->extra[i].sftp) {
+                            sftp_session_destroy((sftp_session_t *)c->extra[i].sftp);
+                            c->extra[i].sftp = NULL;
+                        }
+                        c->extra[i].used = false;
+                    }
+                }
+            } else {
+                send_channel_simple(c, SSH_MSG_CHANNEL_CLOSE);
+                break;
+            }
         } else if (msg == SSH_MSG_GLOBAL_REQUEST) {
             if (handle_global_request(c, pl, plen) != 0) {
                 break;
@@ -2142,8 +2292,44 @@ static int ssh_connection_loop(ssh_conn_t *c)
         } else if (msg == SSH_MSG_DISCONNECT) {
             break;
         } else if (msg == SSH_MSG_CHANNEL_DATA) {
-            /* ignore data outside shell/exec */
+            rb_t rb;
+            rb_init(&rb, pl + 1, plen - 1);
+            uint32_t recip = rb_u32(&rb);
+            const uint8_t *data;
+            size_t dlen;
+            if (!rb_bytes(&rb, &data, &dlen) || rb.err) {
+                break;
+            }
+            ssh_extra_chan_t *dst = NULL;
+            if (recip != 0) {
+                for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
+                    if (c->extra[i].used && c->extra[i].local_channel == recip) {
+                        dst = &c->extra[i];
+                        break;
+                    }
+                }
+            }
+            if (dst) {
+                uint8_t buf[16];
+                wb_t wb;
+                wb_init(&wb, buf, sizeof(buf));
+                wb_u8(&wb, SSH_MSG_CHANNEL_WINDOW_ADJUST);
+                wb_u32(&wb, dst->remote_channel);
+                wb_u32(&wb, (uint32_t)dlen);
+                ssh_send_packet(c, buf, wb.len);
+                if (dst->sftp) {
+                    sftp_extra_out_t out = {.c = c, .ec = dst};
+                    sftp_session_input((sftp_session_t *)dst->sftp, data, dlen, sftp_extra_send, &out);
+                }
+            }
         }
+    }
+    for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
+        if (c->extra[i].sftp) {
+            sftp_session_destroy((sftp_session_t *)c->extra[i].sftp);
+            c->extra[i].sftp = NULL;
+        }
+        c->extra[i].used = false;
     }
     ssh_finish_session(c, exit_code);
     return 0;

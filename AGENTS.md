@@ -205,6 +205,8 @@ payload: 重复 [u16 type(0=file,1=dir) | u16 path_len | u32 data_len | path(byt
 ## 11. 当前状态与后续方向
 
 - 已完成并实测：Phase 0（备份/环境）、1（串口 CLI/服务/WiFi/网页/LittleFS/SNTP/GPIO/I2C/NVS）、2（SSH-2）、3 核心（WAMR+host API+autostart+MQTT）、4（`.espkg`+Ed25519+商店+网页商店）、5 部分（espman CLI/GUI、OTA、dmesg、MQTT 测试 broker）
-- 最新完成：SSH 多客户端并发（3）、附加 exec 通道、CRLF/动态 prompt、`cd/pwd/ls`；**SFTP v3 子系统**（FinalShell/WinSCP/paramiko 上传下载，实测 100KB 校验/rename/rmdir 通过）；**网页文件管理 `/files` + `/api/fs/*`**；`espman.py ls/get/put/mkdir/rm`
+- 最新完成：SSH 多客户端并发（3）、附加 exec 通道、CRLF/动态 prompt、`cd/pwd/ls`；**SFTP v3 子系统**（WinSCP/FileZilla/sftp/paramiko 上传下载，实测 100KB 校验/rename/rmdir 通过）；**网页文件管理 `/files` + `/api/fs/*`**；`espman.py ls/get/put/mkdir/rm`
+- **FinalShell 4.6.5 文件面板兼容**：实测 FinalShell 4.6.5 不用 SFTP，而是同连接额外 exec 通道执行 `ls --color=never -l --full-time -a ` 并解析 GNU `ls -l --full-time` 文本（另有监控脚本 `ps -HewO lstart ex;echo finalshell_separator;...`，用 `;` 串联多条命令）。固件需保持：①`ls` 支持 `--full-time/--color=never/--all/-l/-a` 等并输出 `total N` + `.`/`..` + `权限 链接数 用户 组 大小 yyyy-MM-dd HH:mm:ss.nnnnnnnnn +0800 名称`（单空格、LF 行尾）；②exec 输出必须用 `ssh_extra_write_raw`/`ssh_ctx_write_raw`（**不要 CRLF 转换**，FinalShell 按 Linux exec 的 `\n` 解析；交互 shell 才用 CRLF）；③`shell_exec_line` 支持 `;` 命令链（引号内不拆），`SHELL_LINE_MAX=1024`；④exec `cmdbuf` ≥1024（FinalShell 监控命令 434+ 字节）；⑤提供 `uname`（-s/-n/-r/-v/-m/-p/-o/-a）、`ip addr`、`cat /etc/passwd` 虚拟文件，否则监控/解析脚本可能出错。排查时在 `ssh_server.c` 的 conn/shell 循环打印 msg 类型、channel request 和 exec 命令原文到 dmesg 最有效（调试后已清理日志）。
+- 曾踩坑：FinalShell 解析空/错输出会在客户端抛 `NullPointerException: Cannot invoke "String.equals(Object)" because "<parameter1>" is null`（不是设备崩溃）。
 - 未完成/可选：WASI 文件系统预打开替代方案；更多示例 app（WASM Web 面板/MQTT 桥/定时任务）；WASM 应用并发与资源配额；商店页展示运行状态；GUI 打包 exe；OTA 版本号对比与回滚；SSH 防爆破/HTTPS/索引签名；Web 文件接口/API 目前无认证（仅限局域网，按需加 HTTP 认证）
 - 注意：`backups/README.md` 记录了原小智 Flash 的恢复命令（`esptool write_flash 0x0 backups\local_backup.bin`）

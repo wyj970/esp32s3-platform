@@ -13,7 +13,7 @@
 static const char *TAG = "shell";
 
 #define SHELL_MAX_CMDS 64
-#define SHELL_LINE_MAX 512
+#define SHELL_LINE_MAX 1024
 
 static const shell_cmd_t *s_cmds[SHELL_MAX_CMDS];
 static int s_cmd_count;
@@ -218,23 +218,8 @@ int shell_count(void)
     return s_cmd_count;
 }
 
-int shell_exec_line(shell_ctx_t *ctx, const char *line)
+static int shell_exec_one(shell_ctx_t *ctx, char *buf)
 {
-    if (!ctx || !line) {
-        return -1;
-    }
-    while (*line == ' ' || *line == '\t') {
-        line++;
-    }
-    if (*line == '\0' || *line == '#') {
-        return 0;
-    }
-    char buf[SHELL_LINE_MAX];
-    if (strlen(line) >= sizeof(buf)) {
-        shell_ctx_puts(ctx, "error: line too long\n");
-        return -1;
-    }
-    strcpy(buf, line);
     char *argv[32];
     int argc = esp_console_split_argv(buf, argv, sizeof(argv) / sizeof(argv[0]));
     if (argc <= 0) {
@@ -257,6 +242,55 @@ int shell_exec_line(shell_ctx_t *ctx, const char *line)
         xSemaphoreGive(s_lock);
     }
     return rc;
+}
+
+int shell_exec_line(shell_ctx_t *ctx, const char *line)
+{
+    if (!ctx || !line) {
+        return -1;
+    }
+    while (*line == ' ' || *line == '\t') {
+        line++;
+    }
+    if (*line == '\0' || *line == '#') {
+        return 0;
+    }
+    char buf[SHELL_LINE_MAX];
+    if (strlen(line) >= sizeof(buf)) {
+        shell_ctx_puts(ctx, "error: line too long\n");
+        return -1;
+    }
+    strcpy(buf, line);
+    /* Support ';' separated command lists (used by FinalShell monitor scripts).
+     * Semicolons inside single/double quotes are preserved. */
+    int last_rc = 0;
+    char *seg = buf;
+    while (seg) {
+        char *next = NULL;
+        char q = 0;
+        for (char *p = seg; *p; p++) {
+            if (q) {
+                if (*p == q) {
+                    q = 0;
+                }
+            } else if (*p == '\'' || *p == '"') {
+                q = *p;
+            } else if (*p == ';') {
+                *p = 0;
+                next = p + 1;
+                break;
+            }
+        }
+        char *s = seg;
+        while (*s == ' ' || *s == '\t') {
+            s++;
+        }
+        if (*s && *s != '#') {
+            last_rc = shell_exec_one(ctx, s);
+        }
+        seg = next;
+    }
+    return last_rc;
 }
 
 esp_err_t shell_serial_start(void)

@@ -97,6 +97,7 @@ esp32s3-platform/
 - 支持 pty/交互 shell（本地回显/退格/Ctrl-C/Ctrl-D/exit、`cd`/`pwd` 等 Linux 风格文件命令）、exec、exit-status；**最多 3 个客户端并发**（各自任务 20KB 栈），交互 shell 期间兼容客户端监控的额外 4 个 exec 通道（FinalShell 等）；空闲 10s 自动 SSH_MSG_IGNORE 保活；已通过 paramiko 5.1、OpenSSH 9.5 验证
 - **SFTP v3 子系统**：主会话或同连接附加通道均可 `subsystem sftp`（FinalShell/WinSCP/FileZilla/`sftp`/paramiko 原生拖拽上传下载）；支持 OPEN/READ/WRITE/CLOSE/STAT/LSTAT/FSTAT/OPENDIR/READDIR/MKDIR/RMDIR/REMOVE/RENAME/REALPATH，虚拟根 `/` 列 `apps/ storage/`，路径限制在 `/storage` `/apps`；12 个并发句柄、单次 READ ≤16KB
 - Windows 管理端 `src/tools/espman.py` 新增文件命令：`ls [path]`、`get <remote> [local]`、`put <local> [remote]`、`mkdir <path>`、`rm <path>`
+- **FinalShell 4.6.5 文件面板兼容**：FinalShell 不走 SFTP，而是通过附加 SSH exec 通道执行 `ls --color=never -l --full-time -a [path]` 等 shell 命令并解析；固件已支持 GNU 风格 `ls` 长选项（`-l -a -h -F --full-time --color=...` 等，`total` 行、`.`/`..`）、`;` 多命令链、`uname`、`ip addr`、虚拟 `/etc/passwd`，并让 exec 输出使用 LF 换行（交互 shell 仍 CRLF）
 
 ### 3.5 存储 / 分区（16MB）
 

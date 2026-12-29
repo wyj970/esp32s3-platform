@@ -103,6 +103,7 @@ sftp.close(); t.close()
 
 - Windows 命令行也可用 `espman.py`（走设备网页 API，无需 SFTP 客户端）：`espman.py ls /storage`、`espman.py put local.bin /storage/local.bin`、`espman.py get /storage/local.bin local.bin`
 - 网页文件管理：浏览器打开 `http://192.168.1.50/files`，可浏览 `/storage` `/apps`、拖拽上传、下载、新建目录、删除
+- **FinalShell**：FinalShell 4.6.5 的文件面板不走 SFTP，而是通过额外 session 通道的 `exec` 执行 `ls --color=never -l --full-time -a ` 并解析 GNU `ls -l --full-time` 输出；固件已兼容这些选项/输出格式及 `;` 复合命令、`uname`、`ip addr`、`/etc/passwd` 等。若客户端支持 SFTP（WinSCP/FileZilla/MobaXterm/sftp/paramiko），也可直接使用上面的 SFTP 方式
 
 ### 1.5 交互式 shell 操作
 

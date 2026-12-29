@@ -561,17 +561,61 @@ static int cmd_i2c(shell_ctx_t *ctx, int argc, char **argv)
 /* filesystem / nvs                                                    */
 /* ------------------------------------------------------------------ */
 
+static void ls_long_line(shell_ctx_t *ctx, const char *name, const struct stat *st, bool ok,
+                         bool full_time)
+{
+    bool is_dir = ok && S_ISDIR(st->st_mode);
+    const char *perms = !ok ? "?---------" : (is_dir ? "drwxr-xr-x" : "-rw-r--r--");
+    long size = is_dir ? 4096 : (ok ? (long)st->st_size : 0);
+    char line[320];
+    char tbuf[48];
+    time_t t = ok ? st->st_mtime : 0;
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    if (full_time) {
+        strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tmv);
+        snprintf(line, sizeof(line), "%s %d root root %ld %s.000000000 +0800 %s\n", perms, is_dir ? 2 : 1, size,
+                 tbuf, name);
+    } else {
+        strftime(tbuf, sizeof(tbuf), "%b %e %H:%M", &tmv);
+        snprintf(line, sizeof(line), "%s %d root root %ld %s %s\n", perms, is_dir ? 2 : 1, size, tbuf, name);
+    }
+    shell_ctx_puts(ctx, line);
+}
+
 static int cmd_ls(shell_ctx_t *ctx, int argc, char **argv)
 {
-    bool long_fmt = false, show_all = false;
+    bool long_fmt = false, show_all = false, full_time = false;
     const char *arg_path = NULL;
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] == '-' && argv[i][1]) {
+            if (argv[i][1] == '-') {
+                /* accept common GNU long options used by clients (FinalShell etc.) */
+                if (strcmp(argv[i], "--full-time") == 0) {
+                    full_time = true;
+                    long_fmt = true;
+                } else if (strcmp(argv[i], "--all") == 0) {
+                    show_all = true;
+                } else if (strcmp(argv[i], "--human-readable") == 0) {
+                    /* ignore */
+                } else if (strncmp(argv[i], "--color", 7) == 0 ||
+                           strncmp(argv[i], "--time-style", 12) == 0 ||
+                           strncmp(argv[i], "--quoting-style", 15) == 0 ||
+                           strncmp(argv[i], "--sort", 6) == 0 ||
+                           strcmp(argv[i], "--group-directories-first") == 0) {
+                    /* ignore */
+                } else {
+                    /* be permissive for unknown long options */
+                }
+                continue;
+            }
             for (char *p = argv[i] + 1; *p; p++) {
                 if (*p == 'l') {
                     long_fmt = true;
-                } else if (*p == 'a') {
+                } else if (*p == 'a' || *p == 'A') {
                     show_all = true;
+                } else if (*p == 'h' || *p == 'F' || *p == '1') {
+                    /* ignore */
                 } else {
                     shell_ctx_printf(ctx, "ls: invalid option -- '%c'\n", *p);
                     return 1;
@@ -585,8 +629,22 @@ static int cmd_ls(shell_ctx_t *ctx, int argc, char **argv)
     shell_resolve_path(ctx, arg_path ? arg_path : "", path, sizeof(path));
     if (strcmp(path, "/") == 0) {
         if (long_fmt) {
-            shell_ctx_puts(ctx, "drwxr-xr-x 1 root root        - apps\ndrwxr-xr-x 1 root root        - storage\n");
+            struct stat st;
+            memset(&st, 0, sizeof(st));
+            st.st_mode = S_IFDIR | 0755;
+            time_t now = time(NULL);
+            st.st_mtime = now;
+            shell_ctx_puts(ctx, "total 0\n");
+            if (show_all) {
+                ls_long_line(ctx, ".", &st, true, full_time);
+                ls_long_line(ctx, "..", &st, true, full_time);
+            }
+            ls_long_line(ctx, "apps", &st, true, full_time);
+            ls_long_line(ctx, "storage", &st, true, full_time);
         } else {
+            if (show_all) {
+                shell_ctx_puts(ctx, ".  ..  ");
+            }
             shell_ctx_puts(ctx, "apps  storage\n");
         }
         return 0;
@@ -598,6 +656,24 @@ static int cmd_ls(shell_ctx_t *ctx, int argc, char **argv)
     }
     struct dirent *e;
     bool first = true;
+    if (long_fmt) {
+        shell_ctx_puts(ctx, "total 0\n");
+    }
+    if (show_all) {
+        struct stat dst;
+        bool dok = (stat(path, &dst) == 0);
+        if (!dok) {
+            memset(&dst, 0, sizeof(dst));
+            dst.st_mode = S_IFDIR | 0755;
+        }
+        if (long_fmt) {
+            ls_long_line(ctx, ".", &dst, true, full_time);
+            ls_long_line(ctx, "..", &dst, true, full_time);
+        } else {
+            shell_ctx_puts(ctx, ".  ..  ");
+            first = false;
+        }
+    }
     while ((e = readdir(d)) != NULL) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
             continue;
@@ -610,13 +686,7 @@ static int cmd_ls(shell_ctx_t *ctx, int argc, char **argv)
         struct stat st;
         bool ok = (stat(full, &st) == 0);
         if (long_fmt) {
-            if (ok && S_ISDIR(st.st_mode)) {
-                shell_ctx_printf(ctx, "drwxr-xr-x 1 root root %8s %s\n", "-", e->d_name);
-            } else if (ok) {
-                shell_ctx_printf(ctx, "-rw-r--r-- 1 root root %8ld %s\n", (long)st.st_size, e->d_name);
-            } else {
-                shell_ctx_printf(ctx, "?--------- 1 root root %8s %s\n", "-", e->d_name);
-            }
+            ls_long_line(ctx, e->d_name, &st, ok, full_time);
         } else {
             shell_ctx_printf(ctx, "%s%s", first ? "" : "  ", e->d_name);
         }
@@ -634,6 +704,10 @@ static int cmd_cat(shell_ctx_t *ctx, int argc, char **argv)
     if (argc < 2) {
         shell_ctx_puts(ctx, "usage: cat <file>\n");
         return 1;
+    }
+    if (strcmp(argv[1], "/etc/passwd") == 0) {
+        shell_ctx_puts(ctx, "root:x:0:0:root:/root:/bin/sh\nadmin:x:1000:1000:admin:/:/bin/sh\n");
+        return 0;
     }
     char path[SHELL_PATH_MAX];
     shell_resolve_path(ctx, argv[1], path, sizeof(path));
@@ -1008,6 +1082,9 @@ static int cmd_ota(shell_ctx_t *ctx, int argc, char **argv)
 /* registration                                                        */
 /* ------------------------------------------------------------------ */
 
+static int cmd_uname(shell_ctx_t *ctx, int argc, char **argv);
+static int cmd_ip(shell_ctx_t *ctx, int argc, char **argv);
+
 static const shell_cmd_t s_cmds[] = {
     {"help", "list commands", "", cmd_help},
     {"version", "show firmware and hardware version", "", cmd_version},
@@ -1026,6 +1103,8 @@ static const shell_cmd_t s_cmds[] = {
     {"cd", "change current directory", "[dir]", cmd_cd},
     {"pwd", "print working directory", "", cmd_pwd},
     {"echo", "print text", "<text...>", cmd_echo},
+    {"uname", "print system information", "[-a|-s|-n|-r|-v|-m]", cmd_uname},
+    {"ip", "network interfaces (ip addr)", "[addr]", cmd_ip},
     {"clear", "clear terminal screen", "", cmd_clear},
     {"cat", "print file contents", "<file>", cmd_cat},
     {"write", "write text to a file", "<file> <text>", cmd_write, SHELL_ROLE_ADMIN},
@@ -1039,6 +1118,46 @@ static const shell_cmd_t s_cmds[] = {
     {"ssh", "SSH server info/port", "<status|fingerprint|port>", cmd_ssh, SHELL_ROLE_ADMIN},
     {"ota", "OTA update from URL", "<url|status>", cmd_ota, SHELL_ROLE_ADMIN},
 };
+
+static int cmd_uname(shell_ctx_t *ctx, int argc, char **argv)
+{
+    const char *flag = argc > 1 ? argv[1] : "-s";
+    if (strcmp(flag, "-a") == 0 || strcmp(flag, "--all") == 0) {
+        shell_ctx_puts(ctx, "Linux esp32s3 5.5.7 #1 SMP ESP-IDF xtensa GNU/Linux\n");
+    } else if (strcmp(flag, "-n") == 0 || strcmp(flag, "--nodename") == 0) {
+        shell_ctx_puts(ctx, "esp32s3\n");
+    } else if (strcmp(flag, "-r") == 0 || strcmp(flag, "--kernel-release") == 0) {
+        shell_ctx_puts(ctx, "5.5.7\n");
+    } else if (strcmp(flag, "-v") == 0 || strcmp(flag, "--kernel-version") == 0) {
+        shell_ctx_puts(ctx, "#1 SMP ESP-IDF\n");
+    } else if (strcmp(flag, "-m") == 0 || strcmp(flag, "--machine") == 0 ||
+               strcmp(flag, "-p") == 0) {
+        shell_ctx_puts(ctx, "xtensa\n");
+    } else if (strcmp(flag, "-o") == 0) {
+        shell_ctx_puts(ctx, "GNU/Linux\n");
+    } else {
+        shell_ctx_puts(ctx, "Linux\n");
+    }
+    return 0;
+}
+
+static int cmd_ip(shell_ctx_t *ctx, int argc, char **argv)
+{
+    char ip[32] = "";
+    netcfg_get_ip(ip, sizeof(ip));
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    shell_ctx_printf(ctx,
+                     "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 1500 qdisc noop state UNKNOWN\n"
+                     "    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n"
+                     "    inet 127.0.0.1/8 scope host lo\n"
+                     "2: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state %s\n"
+                     "    link/ether %02x:%02x:%02x:%02x:%02x:%02x brd ff:ff:ff:ff:ff:ff\n"
+                     "    inet %s/24 brd 192.168.1.255 scope global wlan0\n",
+                     netcfg_is_connected() ? "UP" : "DOWN", mac[0], mac[1], mac[2], mac[3], mac[4],
+                     mac[5], ip[0] ? ip : "0.0.0.0");
+    return 0;
+}
 
 void register_commands(void)
 {
