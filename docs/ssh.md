@@ -150,7 +150,7 @@ $py = "<python>"
 |---|---|
 | `pwd` | 显示当前目录 |
 | `cd [dir]` | 切换当前目录；`cd` 无参数回到 `/`；支持 `cd ..`、`cd /apps/webpanel`、`cd webpanel`；目录不存在会报错 |
-| `ls [path]` | 列出目录（默认当前目录；`/` 显示 `apps/ storage/`；目录带 `/`、文件带大小）；例 `cd /apps/webpanel; ls` |
+| `ls [-l] [-a] [path]` | 类 Linux ls：默认只列名称、两个空格分隔（如 `bootlog  gpioapp  wasiapp  webpanel`），默认隐藏 `.` 开头项；`-l` 长格式（类型/大小），`-a` 显示隐藏项；例 `ls /apps`、`ls -la /apps/webpanel` |
 | `cat <file>` | 输出文件内容（文本/二进制原样）；例 `cat manifest.json` |
 | `write <file> <text>` | 创建/覆盖文件并写入文本（admin）；例 `write note.txt hello` |
 | `mv <src> <dst>` | 重命名文件或目录（admin）；例 `mv a.txt b.txt` |
