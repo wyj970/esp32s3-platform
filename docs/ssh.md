@@ -11,8 +11,8 @@ ESP32-S3 固件内置自研轻量 SSH-2 服务端（端口 22），支持交互�
 |---|---|
 | 设备地址 | `192.168.1.50`（以 `wifi status` 或 `http://<ip>/api/status` 实际为准） |
 | 端口 | `22`（可用 `ssh port <n>` 修改后 `svc restart ssh` 生效） |
-| 用户名 | **任意**（例如 `admin`，不校验用户名） |
-| 默认密码 | **`esp32s3`**（首次登录后请立即用 `passwd <新密码>` 修改） |
+| 用户名 | **校验账号**：默认管理员 `admin`；支持多用户（最多 8 个，`admin` / `user` 两种角色，见 §2.7b） |
+| 默认密码 | **`esp32s3`**（属于 `admin` 用户；首次登录后请立即用 `passwd <新密码>` 修改自己的密码） |
 | 主机密钥类型 | `ecdsa-sha2-nistp256`（首次启动生成并保存在 NVS） |
 | 主机指纹 | `SHA256:device-host-key-fingerprint` |
 | 认证方式 | 仅密码（password） |
@@ -51,7 +51,7 @@ sshpass -p esp32s3 ssh -p 22 admin@192.168.1.50 "df"
 ### 1.3 PuTTY
 
 - Session → Host Name: `192.168.1.50`，Port: `22`，Connection type: `SSH`
-- 首次连接核对指纹后 Accept；用户名填 `admin`；密码 `esp32s3`
+- 首次连接核对指纹后 Accept；用户名填 `admin`（或已创建的其他用户名）；密码 `esp32s3` / 对应用户密码
 - 终端类型默认即可（固件支持 pty-req；未请求 pty 时也能用，只是本地不回显）
 
 ### 1.4 Python（paramiko）示例
@@ -69,6 +69,7 @@ $py = "<python>"
 - 退出：输入 `exit` 或 `logout`，或按 Ctrl-D（空行时）；服务端发送 exit-status/EOF/CLOSE
 - `reboot` 会立刻重启（连接断开，约 10 秒后再连）
 - 同一时刻只服务一个 SSH 客户端；exec 模式执行完一条命令后连接关闭
+- 登录身份决定权限：`admin` 可用全部命令；`user` 只能执行查询/只读类命令（见 §2.7b），越权会返回 `permission denied (admin only)`（exit-status 126）；串口控制台默认 `admin`
 - 串口控制台与 SSH 同时操作时命令串行执行（全局互斥）
 
 ---
@@ -157,10 +158,26 @@ $py = "<python>"
 
 | 命令 | 含义 / 示例 |
 |---|---|
-| `passwd <new-password>` | 修改 SSH 登录密码（≥4 位，加盐 SHA-256 存 NVS）；例 `passwd MyS3cret!`（立即生效，无需重启） |
+| `passwd <new-password>` | 修改**当前登录用户**的密码（≥4 位，加盐 SHA-256 存 NVS）；任何角色可用；例 `passwd MyS3cret!`（立即生效） |
 | `ssh status` | 查看 SSH 服务状态、端口、host key 类型、指纹（hex 与 base64）、是否仍为默认密码 |
 | `ssh fingerprint` | 仅打印主机密钥指纹（同 `ssh status` 的指纹部分） |
 | `ssh port [n]` | 查看或设置 SSH 端口（1–65535，存 NVS）；修改后需 `svc restart ssh` 生效；例 `ssh port 2222` |
+
+### 2.7b 用户管理（仅 admin 可执行）
+
+| 命令 | 含义 / 示例 |
+|---|---|
+| `user list` | 列出全部用户、角色（admin/user），并提示 admin 是否仍在使用默认密码 |
+| `user add <name> <password> [admin\|user]` | 添加用户；用户名 1–15 位 `[A-Za-z0-9_-]`，密码 4–64 位，角色默认 `user`，最多 8 个用户；例 `user add bob bob1234 user`、`user add ops opsPass99 admin` |
+| `user del <name>` | 删除用户；不能删除当前登录用户，也不能删除最后一个 admin |
+| `user passwd <name> <new-password>` | 管理员重置任意用户的密码；例 `user passwd bob newpass1` |
+
+**角色权限说明**
+
+- `admin`：全部命令
+- `user`（普通用户）可执行：`help version free ps uptime dmesg time`、`wifi status`/`wifi scan`、`ping`、`gpio get`、`i2c scan`/`i2c read`、`ls`/`cat`/`df`、`app list`/`app status`、`passwd`（改自己密码）
+- 仅 `admin` 可执行：`reboot loglevel write rm mkdir nvs svc ssh mqtt pkg ota`、`user ...`、`wifi connect/disconnect/forget/ap`、`gpio set/mode`、`i2c write`、`app run/stop`
+- 串口控制台（COMx）默认以 `admin` 身份运行，不受 SSH 账号影响
 
 ### 2.8 OTA 固件升级
 
@@ -207,7 +224,8 @@ $py = "<python>"
 
 | 现象 | 处理 |
 |---|---|
-| `Permission denied (password)` | 密码错误；默认 `esp32s3`（若已改请用新密码）；或用串口 `passwd <新密码>` 重置 |
+| `Permission denied (password)` | 用户名不存在或密码错误（现在会校验用户名）；默认账号 `admin` / 密码 `esp32s3`；忘记密码可用串口以 admin 身份 `passwd <新密码>` 或 `user passwd admin <新密码>` 重置 |
+| `permission denied (admin only)` | 当前登录的是 `user` 角色，该命令仅 `admin` 可用；改用 admin 账号或让管理员执行 |
 | `Connection refused` / 超时 | 设备未连上同一网络或仍在启动/重启（等 ~10 秒）；用串口 `wifi status` 确认 IP；确认 `svc status ssh` 为运行 |
 | 主机指纹不一致 | 设备 NVS 被擦除/重刷过会生成新主机密钥；串口 `ssh status` 查看新指纹；NVS 保留则指纹不变 |
 | 同时第二个 SSH 连不上 | 固件为单会话，先断开已有连接 |
@@ -227,10 +245,11 @@ esp32s3> wifi status
 station ip:   192.168.1.50
 
 # 2) 电脑上 SSH 登录
-ssh admin@192.168.1.50            # 密码 esp32s3
+ssh admin@192.168.1.50            # 默认账号 admin，密码 esp32s3（用户名会校验）
 
 # 3) 第一次登录先改密码
 esp32s3> passwd MyNewPass123
+esp32s3> user add bob bob1234 user    # 可选：添加一个普通用户（admin 专属）
 
 # 4) 常用自检
 esp32s3> version

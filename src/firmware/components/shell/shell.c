@@ -91,6 +91,10 @@ static int console_trampoline(int argc, char **argv)
         shell_ctx_printf(&s_serial_ctx, "%s: command not found\n", argv[0]);
         return 127;
     }
+    if ((c->min_role > 0 ? c->min_role : 0) > (s_serial_ctx.role > 0 ? s_serial_ctx.role : 0)) {
+        shell_ctx_printf(&s_serial_ctx, "%s: permission denied (admin only)\n", c->name);
+        return 126;
+    }
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
@@ -199,6 +203,10 @@ int shell_exec_line(shell_ctx_t *ctx, const char *line)
         shell_ctx_printf(ctx, "%s: command not found\n", argv[0]);
         return 127;
     }
+    if ((c->min_role > 0 ? c->min_role : 0) > (ctx->role > 0 ? ctx->role : 0)) {
+        shell_ctx_printf(ctx, "%s: permission denied (admin only)\n", c->name);
+        return 126;
+    }
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
@@ -217,6 +225,8 @@ esp_err_t shell_serial_start(void)
     s_serial_ctx.write = serial_write;
     s_serial_ctx.user = NULL;
     s_serial_ctx.is_ssh = false;
+    s_serial_ctx.username = "admin";
+    s_serial_ctx.role = SHELL_ROLE_ADMIN;
 
     for (int i = 0; i < s_cmd_count; i++) {
         register_console_cmd(s_cmds[i]);

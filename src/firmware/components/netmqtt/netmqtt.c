@@ -160,6 +160,7 @@ static const shell_cmd_t s_mqtt_cmd = {
     .help = "MQTT bridge client (status/set/pub)",
     .hint = "<status|set|pub>",
     .fn = cmd_mqtt,
+    .min_role = SHELL_ROLE_ADMIN,
 };
 
 esp_err_t netmqtt_start(void)

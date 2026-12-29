@@ -524,12 +524,20 @@ static int cmd_app(shell_ctx_t *ctx, int argc, char **argv)
         return 1;
     }
     if (strcmp(argv[1], "run") == 0 && argc >= 3) {
+        if (ctx->role < SHELL_ROLE_ADMIN) {
+            shell_ctx_puts(ctx, "app run: permission denied (admin only)\n");
+            return 1;
+        }
         char err[96] = "";
         esp_err_t e = run_app(argv[2], err, sizeof(err));
         shell_ctx_printf(ctx, "%s\n", err);
         return e == ESP_OK ? 0 : 1;
     }
     if (strcmp(argv[1], "stop") == 0) {
+        if (ctx->role < SHELL_ROLE_ADMIN) {
+            shell_ctx_puts(ctx, "app stop: permission denied (admin only)\n");
+            return 1;
+        }
         if (!s_app_running) {
             shell_ctx_puts(ctx, "no app is running\n");
             return 0;

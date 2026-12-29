@@ -9,17 +9,23 @@
 typedef struct shell_ctx shell_ctx_t;
 typedef int (*shell_cmd_fn_t)(shell_ctx_t *ctx, int argc, char **argv);
 
+#define SHELL_ROLE_USER 0
+#define SHELL_ROLE_ADMIN 1
+
 typedef struct {
     const char *name;
     const char *help;
     const char *hint;
     shell_cmd_fn_t fn;
+    int min_role; /* 0 = any logged-in user, 1 = admin only (positional initializers default to 0) */
 } shell_cmd_t;
 
 struct shell_ctx {
     void (*write)(shell_ctx_t *ctx, const char *data, size_t len);
     void *user;
     bool is_ssh;
+    const char *username; /* login name ("admin" for the serial console) */
+    int role;             /* SHELL_ROLE_USER or SHELL_ROLE_ADMIN */
 };
 
 void shell_ctx_puts(shell_ctx_t *ctx, const char *s);

@@ -32,6 +32,7 @@
 #include "mbedtls/md.h"
 #include "mbedtls/sha256.h"
 
+#include "auth.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "shell.h"
@@ -280,7 +281,6 @@ static uint8_t s_hostkey_blob[160];
 static size_t s_hostkey_blob_len;
 static char s_fp_hex[65];
 static char s_fp_b64[64];
-static bool s_custom_password;
 
 /* ------------------------------------------------------------------ */
 /* small crypto helpers                                                */
@@ -402,71 +402,21 @@ const char *ssh_fingerprint_base64(void)
     return s_fp_b64;
 }
 
-/* password: NVS blob = salt[16] || sha256(salt || pw)[32] */
-static void password_hash(const uint8_t salt[16], const char *pw, uint8_t out[32])
-{
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);
-    mbedtls_sha256_update(&ctx, salt, 16);
-    mbedtls_sha256_update(&ctx, (const uint8_t *)pw, strlen(pw));
-    mbedtls_sha256_finish(&ctx, out);
-    mbedtls_sha256_free(&ctx);
-}
-
+/* Authentication is handled by the multi-user `auth` component (NVS ns "auth").
+ * These wrappers kept for the `passwd`/`ssh status` commands operate on user "admin". */
 esp_err_t ssh_set_password(const char *pw)
 {
-    if (!pw) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    uint8_t blob[48];
-    esp_fill_random(blob, 16);
-    password_hash(blob, pw, blob + 16);
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(SSH_NVS_NS, NVS_READWRITE, &h);
-    if (err != ESP_OK) {
-        return err;
-    }
-    err = nvs_set_blob(h, "pass", blob, sizeof(blob));
-    if (err == ESP_OK) {
-        err = nvs_commit(h);
-    }
-    nvs_close(h);
-    if (err == ESP_OK) {
-        s_custom_password = strcmp(pw, SSH_DEFAULT_PASSWORD) != 0;
-    }
-    return err;
+    return auth_set_password("admin", pw);
 }
 
 bool ssh_verify_password(const char *pw)
 {
-    if (!pw) {
-        return false;
-    }
-    uint8_t blob[48];
-    size_t blen = sizeof(blob);
-    nvs_handle_t h;
-    if (nvs_open(SSH_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
-        esp_err_t err = nvs_get_blob(h, "pass", blob, &blen);
-        nvs_close(h);
-        if (err != ESP_OK || blen != sizeof(blob)) {
-            return strcmp(pw, SSH_DEFAULT_PASSWORD) == 0;
-        }
-    } else {
-        return strcmp(pw, SSH_DEFAULT_PASSWORD) == 0;
-    }
-    uint8_t hash[32];
-    password_hash(blob, pw, hash);
-    uint8_t diff = 0;
-    for (int i = 0; i < 32; i++) {
-        diff |= hash[i] ^ blob[16 + i];
-    }
-    return diff == 0;
+    return auth_check("admin", pw, NULL) == 0;
 }
 
 bool ssh_has_custom_password(void)
 {
-    return s_custom_password;
+    return !auth_is_default_admin_password();
 }
 
 int ssh_get_port(void)
@@ -514,6 +464,8 @@ typedef struct {
     ssh_cipher_t rx;
 
     char client_ver[256];
+    char username[32];
+    int role;
     uint8_t i_c[4096];
     size_t i_c_len;
     uint8_t i_s[512];
@@ -1275,9 +1227,12 @@ static int ssh_do_auth(ssh_conn_t *c)
                 size_t clen = pwlen < sizeof(pwbuf) - 1 ? pwlen : sizeof(pwbuf) - 1;
                 memcpy(pwbuf, pw, clen);
                 pwbuf[clen] = 0;
-                if (ssh_verify_password(pwbuf)) {
+                int role = AUTH_ROLE_USER;
+                if (auth_check(user, pwbuf, &role) == 0) {
+                    strlcpy(c->username, user, sizeof(c->username));
+                    c->role = role;
                     uint8_t ok = SSH_MSG_USERAUTH_SUCCESS;
-                    ESP_LOGI(TAG, "user '%s' authenticated", user);
+                    ESP_LOGI(TAG, "user '%s' (%s) authenticated", user, auth_role_name(role));
                     return ssh_send_packet(c, &ok, 1);
                 }
                 ESP_LOGW(TAG, "password auth failed for user '%s'", user);
@@ -1572,6 +1527,8 @@ static int ssh_connection_loop(ssh_conn_t *c)
         .write = ssh_ctx_write,
         .user = c,
         .is_ssh = true,
+        .username = c->username,
+        .role = c->role,
     };
     uint32_t exit_code = 0;
     while (!s_stop) {
@@ -1884,29 +1841,8 @@ esp_err_t ssh_init(void)
     }
     s_port = port;
 
-    /* password */
-    uint8_t blob[48];
-    size_t blen = sizeof(blob);
-    bool has_pw = false;
-    if (nvs_open(SSH_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
-        has_pw = (nvs_get_blob(h, "pass", blob, &blen) == ESP_OK && blen == sizeof(blob));
-        nvs_close(h);
-    }
-    if (!has_pw) {
-        ssh_set_password(SSH_DEFAULT_PASSWORD);
-        s_custom_password = false;
-        ESP_LOGW(TAG, "SSH password not configured, using default '%s' (change with 'passwd')",
-                 SSH_DEFAULT_PASSWORD);
-    } else {
-        /* check if it equals default */
-        uint8_t chk[32];
-        password_hash(blob, SSH_DEFAULT_PASSWORD, chk);
-        uint8_t diff = 0;
-        for (int i = 0; i < 32; i++) {
-            diff |= chk[i] ^ blob[16 + i];
-        }
-        s_custom_password = (diff != 0);
-    }
+    /* multi-user authentication table (creates admin/esp32s3 or migrates legacy ssh/pass) */
+    auth_init();
 
     if (hostkey_load_or_generate() == 0) {
         ESP_LOGI(TAG, "host key fingerprint SHA256:%s", s_fp_b64);

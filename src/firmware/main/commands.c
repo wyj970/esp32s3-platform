@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "auth.h"
 #include "board.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -44,6 +45,15 @@
 
 static const char *TAG = "cmd";
 static int s_log_level = ESP_LOG_INFO;
+
+static bool require_admin(shell_ctx_t *ctx, const char *what)
+{
+    if (ctx->role >= SHELL_ROLE_ADMIN) {
+        return true;
+    }
+    shell_ctx_printf(ctx, "%s: permission denied (admin only)\n", what);
+    return false;
+}
 
 /* ------------------------------------------------------------------ */
 /* system                                                              */
@@ -209,6 +219,9 @@ static int cmd_wifi(shell_ctx_t *ctx, int argc, char **argv)
         shell_ctx_puts(ctx, "usage: wifi status|scan|connect <ssid> [pass]|disconnect|forget|ap <on|off>\n");
         return 1;
     }
+    if (strcmp(argv[1], "status") != 0 && strcmp(argv[1], "scan") != 0 && !require_admin(ctx, "wifi")) {
+        return 1;
+    }
     if (strcmp(argv[1], "status") == 0) {
         char ip[16] = "", ssid[33] = "", apssid[33] = "";
         netcfg_get_ip(ip, sizeof(ip));
@@ -370,6 +383,11 @@ static int cmd_gpio(shell_ctx_t *ctx, int argc, char **argv)
         shell_ctx_puts(ctx, "invalid pin (0-48)\n");
         return 1;
     }
+    if (strcmp(argv[1], "set") == 0 || strcmp(argv[1], "mode") == 0) {
+        if (!require_admin(ctx, "gpio")) {
+            return 1;
+        }
+    }
     if (strcmp(argv[1], "get") == 0) {
         shell_ctx_printf(ctx, "gpio %ld = %d\n", pin, gpio_get_level((gpio_num_t)pin));
         return 0;
@@ -447,6 +465,9 @@ static int cmd_i2c(shell_ctx_t *ctx, int argc, char **argv)
 {
     if (argc < 2) {
         shell_ctx_puts(ctx, "usage: i2c scan | read <addr> <reg> [len] | write <addr> <reg> <bytes...>\n");
+        return 1;
+    }
+    if (strcmp(argv[1], "write") == 0 && !require_admin(ctx, "i2c")) {
         return 1;
     }
     esp_err_t err = i2c_ensure_bus();
@@ -795,15 +816,16 @@ static int cmd_svc(shell_ctx_t *ctx, int argc, char **argv)
 static int cmd_passwd(shell_ctx_t *ctx, int argc, char **argv)
 {
     if (argc < 2 || strlen(argv[1]) < 4) {
-        shell_ctx_puts(ctx, "usage: passwd <new-password>  (at least 4 characters)\n");
+        shell_ctx_puts(ctx, "usage: passwd <new-password>  (at least 4 characters; changes current user's password)\n");
         return 1;
     }
-    esp_err_t err = ssh_set_password(argv[1]);
+    const char *user = (ctx->username && ctx->username[0]) ? ctx->username : "admin";
+    esp_err_t err = auth_set_password(user, argv[1]);
     if (err != ESP_OK) {
         shell_ctx_printf(ctx, "failed: %s\n", esp_err_to_name(err));
         return 1;
     }
-    shell_ctx_puts(ctx, "SSH password updated\n");
+    shell_ctx_printf(ctx, "password updated for user '%s'\n", user);
     return 0;
 }
 
@@ -815,8 +837,9 @@ static int cmd_ssh(shell_ctx_t *ctx, int argc, char **argv)
         shell_ctx_printf(ctx, "host key: ecdsa-sha2-nistp256\n");
         shell_ctx_printf(ctx, "fingerprint (hex):  %s\n", ssh_fingerprint_hex());
         shell_ctx_printf(ctx, "fingerprint (b64):  SHA256:%s\n", ssh_fingerprint_base64());
-        shell_ctx_printf(ctx, "password: %s\n",
+        shell_ctx_printf(ctx, "admin password: %s\n",
                          ssh_has_custom_password() ? "custom" : "DEFAULT 'esp32s3' (change with passwd)");
+        shell_ctx_printf(ctx, "users: %d (manage with 'user list|add|del|passwd')\n", auth_count());
         return 0;
     }
     if (strcmp(argv[1], "port") == 0) {
@@ -879,9 +902,9 @@ static const shell_cmd_t s_cmds[] = {
     {"version", "show firmware and hardware version", "", cmd_version},
     {"free", "show heap / PSRAM usage", "", cmd_free},
     {"ps", "list FreeRTOS tasks", "", cmd_ps},
-    {"reboot", "reboot the device", "", cmd_reboot},
+    {"reboot", "reboot the device", "", cmd_reboot, SHELL_ROLE_ADMIN},
     {"uptime", "show uptime", "", cmd_uptime},
-    {"loglevel", "get/set log level 0..5", "[level]", cmd_loglevel},
+    {"loglevel", "get/set log level 0..5", "[level]", cmd_loglevel, SHELL_ROLE_ADMIN},
     {"dmesg", "show recent log buffer (8KB ring)", "[-c]", cmd_dmesg},
     {"time", "show local time and NTP sync status", "", cmd_time},
     {"wifi", "WiFi status/scan/connect/disconnect/ap", "<subcmd>", cmd_wifi},
@@ -890,15 +913,15 @@ static const shell_cmd_t s_cmds[] = {
     {"i2c", "I2C scan/read/write", "<subcmd> ...", cmd_i2c},
     {"ls", "list directory (default /storage)", "[path]", cmd_ls},
     {"cat", "print file contents", "<file>", cmd_cat},
-    {"write", "write text to a file", "<file> <text>", cmd_write},
-    {"rm", "remove file or empty directory", "<path>", cmd_rm},
-    {"mkdir", "create directory", "<dir>", cmd_mkdir},
+    {"write", "write text to a file", "<file> <text>", cmd_write, SHELL_ROLE_ADMIN},
+    {"rm", "remove file or empty directory", "<path>", cmd_rm, SHELL_ROLE_ADMIN},
+    {"mkdir", "create directory", "<dir>", cmd_mkdir, SHELL_ROLE_ADMIN},
     {"df", "show LittleFS usage", "", cmd_df},
-    {"nvs", "NVS get/set/erase", "<subcmd> ...", cmd_nvs},
-    {"svc", "service manager", "<subcmd> ...", cmd_svc},
-    {"passwd", "set SSH password", "<new-password>", cmd_passwd},
-    {"ssh", "SSH server info/port", "<status|fingerprint|port>", cmd_ssh},
-    {"ota", "OTA update from URL", "<url>", cmd_ota},
+    {"nvs", "NVS get/set/erase", "<subcmd> ...", cmd_nvs, SHELL_ROLE_ADMIN},
+    {"svc", "service manager", "<subcmd> ...", cmd_svc, SHELL_ROLE_ADMIN},
+    {"passwd", "change current user password", "<new-password>", cmd_passwd},
+    {"ssh", "SSH server info/port", "<status|fingerprint|port>", cmd_ssh, SHELL_ROLE_ADMIN},
+    {"ota", "OTA update from URL", "<url|status>", cmd_ota, SHELL_ROLE_ADMIN},
 };
 
 void register_commands(void)

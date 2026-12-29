@@ -1096,6 +1096,7 @@ static const shell_cmd_t s_pkg_cmd = {
     .help = "package manager / app store",
     .hint = "<update|list|search|info|install|remove|upgrade|repo|key>",
     .fn = cmd_pkg,
+    .min_role = SHELL_ROLE_ADMIN,
 };
 
 esp_err_t appstore_init(void)

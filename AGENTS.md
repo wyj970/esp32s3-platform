@@ -86,7 +86,8 @@ apps      data spiffs  0x900000  0x700000 (7M, LittleFS 挂 /apps)
 
 | 组件 | 作用 | 要点 |
 |---|---|---|
-| shell | 命令表 + 输出上下文 `shell_ctx_t`（write 回调；serial 走 stdout；ssh 走 CHANNEL_DATA）；`shell_exec_line` 用 `esp_console_split_argv`；互斥锁 | 串口 REPL 用 esp_console，新 REPL 会自动注册内建 help → 先 `esp_console_deregister_help_command()` 再注册我们的 help；REPL task stack 12288 |
+| shell | 命令表 + 输出上下文 `shell_ctx_t`（write 回调；serial 走 stdout；ssh 走 CHANNEL_DATA；`username`/`role` 字段）；`shell_cmd_t.min_role`（0=user,1=admin，位置初始化默认 0），`shell_exec_line`/串口 trampoline 执行前检查角色，越权返回 126；`shell_exec_line` 用 `esp_console_split_argv`；互斥锁 |
+| auth | 多用户账号表（NVS ns `auth` key `users` blob 536B：magic `AUTH`/version + 8×{used,role,name[16],salt16,hash32}）；`auth_check(user,pw,&role)` 校验用户名+密码；首次无表时创建 admin（优先迁移旧 `ssh/pass` blob 的 salt/hash，否则 admin/esp32s3）；`user` 命令（仅 admin）list/add/del/passwd；`passwd <new>` 改当前用户密码（ctx->username）；`auth_init()` 由 ssh_init 调用 | 串口 REPL 用 esp_console，新 REPL 会自动注册内建 help → 先 `esp_console_deregister_help_command()` 再注册我们的 help；REPL task stack 12288 |
 | svc | 服务注册/启停/自启（NVS ns `svc` key=服务名 u8） | `is_running` 回调必须反映“服务已启动”，不能返回初始化标志（曾导致 appd 启动被跳过） |
 | netcfg | WiFi STA/AP、NVS ns `wifi`（ssid/pass/ap_force）、监督任务重连/失败8次开 AP、扫描 | 默认 STA 连接成功且非 forced 时关闭 AP；AP SSID `ESP32S3-XXXX`（MAC后2字节），开放无密码，192.168.4.1 |
 | web | esp_http_server :80；`/`、`/store`、`/api/status`、`/api/wifi`、`/api/store`、`/api/pkg/update|install|remove`、`/api/ota` | httpd stack 16384；`/api/status` 含 version/uptime/heap/ota/wifi/services |
@@ -101,14 +102,17 @@ apps      data spiffs  0x900000  0x700000 (7M, LittleFS 挂 /apps)
 
 ### 5.3 NVS 命名空间
 - `wifi`: ssid, pass, ap_force
-- `ssh`: eckey(blob 97B), pass(blob 48B = salt16||sha256(salt||pw)), port(u16)
+- `ssh`: eckey(blob 97B), port(u16)；旧 `pass`(blob 48B, salt16||sha256(salt||pw)) 仅作为首次迁移来源保留
+- `auth`: users(blob 536B 用户表，见 §5.2 auth)
 - `pkg`: repo(str), pubkey(blob 32B)
 - `mqtt`: uri, user, pass
 - `svc`: <name> u8
 - 默认 SSH 密码 `esp32s3`（首启写入 pass blob；`ssh_has_custom_password()` 仅比较）
 
 ### 5.4 命令一览（main/commands.c + 各组件自注册）
-系统 `help version free ps reboot uptime loglevel dmesg time`；网络 `wifi ping mqtt`；硬件 `gpio i2c`；文件 `ls cat write rm mkdir df`；`nvs`；`svc`；`passwd ssh`；`ota <url>|status`；`pkg ...`；`app run|stop|list|status`。
+系统 `help version free ps reboot uptime loglevel dmesg time`；网络 `wifi ping mqtt`；硬件 `gpio i2c`；文件 `ls cat write rm mkdir df`；`nvs`；`svc`；`passwd ssh user`；`ota <url>|status`；`pkg ...`；`app run|stop|list|status`。
+
+**角色权限**：`min_role` 设为 1（admin）的命令：reboot loglevel write rm mkdir nvs svc ssh mqtt pkg ota user；子命令级检查：wifi 仅 status/scan 允许 user，gpio 仅 get 允许，i2c 仅 scan/read 允许，app 仅 list/status 允许；passwd 任何登录用户可改自己密码；串口 ctx role=admin。
 
 ## 6. `.espkg` 规范与工具链
 
@@ -136,7 +140,7 @@ payload: 重复 [u16 type(0=file,1=dir) | u16 path_len | u32 data_len | path(byt
 - 密钥派生 KDF：`HASH(mpint(K)||H||letter||session_id)`，A/B=IV c2s/s2c，C/D=key c2s/s2c，E/F=MAC key c2s/s2c；发送 NEWKEYS 后激活 tx，收到客户端 NEWKEYS 后激活 rx
 - KEXINIT name-list 大小可达 400+ 字节（OpenSSH 列表很长）→ 用指针+长度 `nl_has/nl_first_is` 在原始数据上扫描，不能截断复制到小缓冲区；`conn->i_c` 4096B
 - tcp 套接字：SO_RCVTIMEO 200ms、SO_SNDTIMEO 1s、TCP_NODELAY；shell 交互用 select(100ms) + `ssh_recv_packet`；Ctrl-D/`exit`/`logout` 置 `exit_requested`，**处理 CHANNEL_DATA 的 for 循环后必须检查 exit_requested 并 break 外层 while**，否则不发送 exit-status/EOF/CLOSE
-- 认证：先 SERVICE_REQUEST→SERVICE_ACCEPT "ssh-userauth"；method "none"/其它 → USERAUTH_FAILURE("password")；password 校验 SHA256(salt||pw) 常量时间比较
+- 认证：先 SERVICE_REQUEST→SERVICE_ACCEPT "ssh-userauth"；method "none"/其它 → USERAUTH_FAILURE("password")；password 调用 `auth_check(user,pw,&role)`：**用户名必须存在且密码匹配**（用户不存在或密码错都失败）；成功后把 `c->username/c->role` 写入 `shell_ctx_t`（serial ctx 固定 admin/admin）；`ssh_set_password`/`ssh_verify_password`/`ssh_has_custom_password` 现在只是 admin 用户的 auth 包装
 - 会话：单 channel id 0；pty-req → 本地回显/行编辑；shell → `shell_exec_line(ctx)`；exec → 执行一次后发 exit-status/EOF/CLOSE 并断连；`ssh_svc_stop` 在 SSH 自身任务内调用时只置 stop 标志不等待（避免自锁死），外部调用等待 `s_running=false`（4s）
 - 调试：`src/tools/ssh_test.py`（paramiko 全流程）、`src/tools/ssh_exec.py <host> <user> <pass> <cmd>...`、`ssh_reboot.py`；串口侧用 `serial_monitor.py` 抓 `ssh:` 日志
 

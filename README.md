@@ -72,7 +72,7 @@ esp32s3-platform/
 ## 3. 功能总览
 
 ### 3.1 Shell（串口与 SSH 共用命令表）
-`help version free ps reboot uptime loglevel dmesg time wifi ping gpio i2c ls cat write rm mkdir df nvs svc passwd ssh ota pkg app mqtt`
+`help version free ps reboot uptime loglevel dmesg time wifi ping gpio i2c ls cat write rm mkdir df nvs svc passwd ssh user ota pkg app mqtt`
 
 ### 3.2 服务管理
 `svc list|start <n>|stop <n>|restart <n>|status <n>|enable <n>|disable <n>`
@@ -85,6 +85,7 @@ esp32s3-platform/
 
 ### 3.4 SSH-2 服务端（自写最小实现）
 - 算法：`curve25519-sha256`、`ecdsa-sha2-nistp256` 主机密钥（首次生成存 NVS）、`aes128-ctr` + `hmac-sha2-256`、密码认证
+- **多用户与用户名校验**：登录时校验用户名+密码（默认管理员 `admin`/`esp32s3`，最多 8 个用户，角色 `admin`/`user`）；`user list|add|del|passwd` 管理用户；`passwd <new>` 修改当前用户密码；`user` 角色仅可执行只读/查询类命令（`reboot/pkg/ota/svc/nvs/mqtt/gpio set/i2c write/wifi connect/app run` 等仅 admin），串口控制台默认 admin
 - 支持 pty/交互 shell（本地回显/退格/Ctrl-C/Ctrl-D/exit）、exec、exit-status；单会话；已通过 paramiko 5.1 与 OpenSSH 9.5 验证
 
 ### 3.5 存储 / 分区（16MB）
@@ -167,7 +168,9 @@ idf.py -C src\firmware -p COMx -b 460800 flash
 串口或 SSH：
   wifi connect MyWiFi <密码>      # 保存并连接；失败会自动开热点 ESP32S3-EA7D
   passwd <新密码>                         # 修改 SSH 密码（默认 esp32s3）
-  ssh status                              # 查看端口/指纹
+  ssh status                              # 查看端口/指纹/用户数
+  user list                               # 查看用户（admin 专属）
+  user add bob bob1234 user               # 添加普通用户（admin 专属）
 电脑：ssh admin@192.168.1.50              # OpenSSH / PuTTY
 ```
 
@@ -226,7 +229,7 @@ powershell -ExecutionPolicy Bypass -File src\tools\espman_gui.ps1   # WinForms G
 
 ## 5. 已知限制与待办
 
-- **安全**：SSH 默认密码 `esp32s3` 请尽快 `passwd` 修改；商店仅局域网 HTTP；无 SSH 防爆破限速；`store/keys/ed25519.key` 为演示私钥，生产请更换并妥善保管
+- **安全**：SSH 默认管理员 `admin` / 密码 `esp32s3` 请尽快 `passwd` 修改；已支持多用户与角色（最多 8 个），但无 SSH 防爆破限速；商店仅局域网 HTTP；`store/keys/ed25519.key` 为演示私钥，生产请更换并妥善保管
 - **WASM**：快速解释器对大模块不支持（已用经典解释器）；WASI 文件系统预打开（fopen）在 ESP-IDF port 不生效，存储用 `host_kv_*`；单应用运行槽（同一时刻仅 1 个应用）；无应用级资源配额
 - **WASM 编译**：需要 `ziglang` pip 包（示例 freestanding 与 WASI 均可用）；WASI 默认 16MB 栈需 `-Wl,-z,stack-size=131072`
 - **OTA**：无版本号对比/签名/回滚策略；依赖 HTTP 可访问
