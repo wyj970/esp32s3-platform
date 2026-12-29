@@ -3,7 +3,7 @@
 把 ESP32-S3（16MB Flash / 8MB PSRAM，板型 bread-compact-wifi）做成"像 Linux 一样用"的嵌入式设备平台：
 串口 / SSH shell、服务管理、WiFi 配网、LittleFS、OTA、WASM 小应用运行时（WAMR）、MQTT 桥、包管理 / 应用商店（`.espkg` + Ed25519 签名），以及 Windows 管理端 / 打包工具。
 
-> SSH 连接方式与命令手册见 [docs/ssh.md](docs/ssh.md)；给 AI 协作者的详细技术手册见 [AGENTS.md](AGENTS.md)。原始设计文档见 `docs/design/`。
+> 烧录说明见 [docs/flash.md](docs/flash.md)；SSH 连接方式与命令手册见 [docs/ssh.md](docs/ssh.md)；给 AI 协作者的详细技术手册见 [AGENTS.md](AGENTS.md)。原始设计文档见 `docs/design/`。
 
 ---
 
