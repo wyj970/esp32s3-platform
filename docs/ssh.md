@@ -21,11 +21,30 @@ ESP32-S3 固件内置自研轻量 SSH-2 服务端（端口 22），支持交互�
 
 > 修改密码：登录后在 shell 里执行 `passwd 新密码`（至少 4 位），或串口控制台执行同命令。
 
-### 1.1 连上设备的前置条件
+### 1.1 连上设备的前置条件与获取设备 IP
 
-1. 设备已连上与你电脑同一个局域网 WiFi（或用串口 `wifi connect <SSID> [密码]` 配置）。
-2. 查看设备 IP：串口/SSH 里 `wifi status`，或浏览器打开设备配网页；无 WiFi 时设备会开配网热点 `ESP32S3-EA7D`（http://192.168.4.1）。
-3. 设备启动后约 9–14 秒 SSH 就绪（WiFi 重连 + DHCP）。
+1. 设备已连上与你电脑同一个局域网 WiFi（首次可用串口 `wifi connect <SSID> [密码]`，或配网网页配置）。
+2. **获取设备 IP 的四种方式**：
+   - **方式 A：串口查看（最直接）**
+     USB 连电脑 → 打开 **COMx**（115200 8N1）→ 等待启动结束出现 `esp32s3>` 提示符 → 输入 `wifi status`：
+     ```
+     status: connected
+     service running: yes
+     station ssid: MyWiFi
+     station ip:   192.168.1.50
+     rssi:         -65 dBm
+     provisioning AP: off
+     ```
+     （打开 COMx 会复位芯片，属正常现象；也可用脚本：`python src\tools\serial_console.py COMx 6 "wifi status"`）
+   - **方式 B：配网热点网页**
+     设备未配网或连 WiFi 失败时会开启开放热点 **`ESP32S3-EA7D`**（名称 `ESP32S3-` + MAC 后两位）。手机/电脑连接该热点 → 浏览器打开 **http://192.168.4.1** → 页面"设备状态"显示 STA IP / 已连 SSID / 配网热点状态，并可在页面上填写 WiFi 名称密码完成配网；配网成功后配网热点自动关闭。
+   - **方式 C：路由器 DHCP 终端列表**
+     登录路由器管理页 → 在线/终端设备列表 → 找主机名 **`esp32s3`** 或 MAC **`aa:bb:cc:dd:ee:ff`**（`version` 命令也会打印 MAC）。
+   - **方式 D：局域网扫描**
+     电脑 `arp -a` 或手机扫描工具扫描同网段（如 192.168.1.0/24），结合串口换 IP 前后对比确认。
+3. 设备启动后约 **9–14 秒** SSH 就绪（WiFi 重连 + DHCP 获取 IP）。
+4. 注意：固件默认通过 DHCP 获取 IP，**路由器重启/租约到期后 IP 可能变化**；如需固定 IP，可在路由器里按 MAC `aa:bb:cc:dd:ee:ff` 添加静态 DHCP 绑定（当前固件未提供静态 IP 配置命令）。
+5. 已知当前设备示例：IP `192.168.1.50`、账号 `admin`、密码 `esp32s3`。
 
 ### 1.2 OpenSSH（Windows 10/11 / Linux / macOS）
 
