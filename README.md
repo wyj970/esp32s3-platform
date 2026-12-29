@@ -89,7 +89,7 @@ esp32s3-platform/
 ### 3.4 SSH-2 服务端（自写最小实现）
 - 算法：`curve25519-sha256`、`ecdsa-sha2-nistp256` 主机密钥（首次生成存 NVS）、`aes128-ctr` + `hmac-sha2-256`、密码认证
 - **多用户与用户名校验**：登录时校验用户名+密码（默认管理员 `admin`/`esp32s3`，最多 8 个用户，角色 `admin`/`user`）；`user list|add|del|passwd` 管理用户；`passwd <new>` 修改当前用户密码；`user` 角色仅可执行只读/查询类命令（`reboot/pkg/ota/svc/nvs/mqtt/gpio set/i2c write/wifi connect/app run` 等仅 admin），串口控制台默认 admin
-- 支持 pty/交互 shell（本地回显/退格/Ctrl-C/Ctrl-D/exit）、exec、exit-status；单会话；已通过 paramiko 5.1 与 OpenSSH 9.5 验证
+- 支持 pty/交互 shell（本地回显/退格/Ctrl-C/Ctrl-D/exit、`cd`/`pwd` 等 Linux 风格文件命令）、exec、exit-status；单连接单主会话，交互 shell 期间兼容客户端监控的额外 4 个 exec 通道（FinalShell 等）；空闲 10s 自动 SSH_MSG_IGNORE 保活；已通过 paramiko 5.1、OpenSSH 9.5 验证
 
 ### 3.5 存储 / 分区（16MB）
 

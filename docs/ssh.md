@@ -88,6 +88,7 @@ $py = "<python>"
 - 退出：输入 `exit` 或 `logout`，或按 Ctrl-D（空行时）；服务端发送 exit-status/EOF/CLOSE
 - `reboot` 会立刻重启（连接断开，约 10 秒后再连）
 - 同一时刻只服务一个 SSH 客户端；exec 模式执行完一条命令后连接关闭
+- **附加通道（FinalShell 等客户端的服务器监控）**：交互 shell 运行期间，同一连接上允许再打开最多 4 个 `session` 通道并执行 `exec` 命令（输出/退出码/EOF/CLOSE 独立返回），主 shell 不受影响
 - 空闲保活：交互 shell 空闲约 10 秒时服务端会自动发送 SSH_MSG_IGNORE 保活包，避免路由器/NAT/WiFi 空闲超时断开；如仍断开可在客户端加 `ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 admin@<ip>`，并查看设备 `dmesg` 中 `ssh: shell session receive ended rc=...` 定位原因
 - 登录身份决定权限：`admin` 可用全部命令；`user` 只能执行查询/只读类命令（见 §2.7b），越权会返回 `permission denied (admin only)`（exit-status 126）；串口控制台默认 `admin`
 - 串口控制台与 SSH 同时操作时命令串行执行（全局互斥）
@@ -258,7 +259,7 @@ $py = "<python>"
 | `Connection refused` / 超时 | 设备未连上同一网络或仍在启动/重启（等 ~10 秒）；用串口 `wifi status` 确认 IP；确认 `svc status ssh` 为运行 |
 | 主机指纹不一致 | 设备 NVS 被擦除/重刷过会生成新主机密钥；串口 `ssh status` 查看新指纹；NVS 保留则指纹不变 |
 | 同时第二个 SSH 连不上 | 固件为单会话，先断开已有连接 |
-| 空闲几秒后连接断开 | 服务端已每 10 秒发送 SSH_MSG_IGNORE 保活；若仍断开，多为 WiFi/路由器空闲超时或设备掉线：客户端加 `-o ServerAliveInterval=15 -o ServerAliveCountMax=3`；设备 `dmesg` 查看 `ssh: shell session receive ended rc=...`、`STA disconnected` 等日志 |
+| 空闲几秒后连接断开 / FinalShell 动不动断开 | 有两个常见原因：① 空闲保活——服务端每 10 秒自动发 SSH_MSG_IGNORE，仍断可在客户端加 `-o ServerAliveInterval=15 -o ServerAliveCountMax=3`；② **FinalShell 的服务器监控**会在同一个 SSH 连接里额外开 session 通道执行 `exec` 命令，旧固件不支持导致其判定掉线重连；当前固件已支持交互 shell 期间额外 4 个 exec 通道（最多 4 个并发 session 通道）。若仍不稳定，可在 FinalShell 中关闭“服务器监控/状态栏监控”或调大超时/心跳；设备 `dmesg` 查看 `ssh: shell session receive ended rc=...`、`STA disconnected` 等日志 |
 | 提示 `permission denied (admin only)` | 当前为 `user` 角色无权限；`cd/pwd/echo/clear/ls/cat/df` 等只读查询可用，`write/rm/mkdir/mv` 需 admin |
 | 修改端口后连不上 | 旧连接仍可用；新端口需 `svc restart ssh` 生效，旧连接会断开；忘记端口可用串口 `ssh port` 查看 |
 | exec 执行完就断开 | 设计如此（单 session，命令结束即关闭连接）；需要连续操作请用交互式 shell |
