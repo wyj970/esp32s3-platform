@@ -1305,12 +1305,48 @@ static void ssh_channel_data(ssh_conn_t *c, const uint8_t *data, size_t len)
     ssh_channel_send(c, c->remote_channel, &c->remote_window, c->remote_maxpacket, data, len);
 }
 
-static void ssh_ctx_write(shell_ctx_t *ctx, const char *data, size_t len)
+/* Terminal output must use CRLF: the client side of an SSH pty is in raw mode,
+ * where a bare '\n' moves down without returning to column 0. */
+static void ssh_convert_crlf(shell_ctx_t *ctx, const char *data, size_t len,
+                             void (*send)(shell_ctx_t *, const char *, size_t))
+{
+    char out[1024];
+    size_t o = 0;
+    char prev = 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = data[i];
+        if (ch == '\n' && prev != '\r') {
+            if (o + 2 > sizeof(out)) {
+                send(ctx, out, o);
+                o = 0;
+            }
+            out[o++] = '\r';
+            out[o++] = '\n';
+        } else {
+            if (o + 1 > sizeof(out)) {
+                send(ctx, out, o);
+                o = 0;
+            }
+            out[o++] = ch;
+        }
+        prev = ch;
+    }
+    if (o) {
+        send(ctx, out, o);
+    }
+}
+
+static void ssh_ctx_write_raw(shell_ctx_t *ctx, const char *data, size_t len)
 {
     ssh_conn_t *c = (ssh_conn_t *)ctx->user;
     if (c) {
         ssh_channel_data(c, (const uint8_t *)data, len);
     }
+}
+
+static void ssh_ctx_write(shell_ctx_t *ctx, const char *data, size_t len)
+{
+    ssh_convert_crlf(ctx, data, len, ssh_ctx_write_raw);
 }
 
 /* output context for exec channels opened while the interactive shell is active
@@ -1322,12 +1358,17 @@ typedef struct {
     uint32_t maxpacket;
 } ssh_extra_ctx_t;
 
-static void ssh_extra_write(shell_ctx_t *ctx, const char *data, size_t len)
+static void ssh_extra_write_raw(shell_ctx_t *ctx, const char *data, size_t len)
 {
     ssh_extra_ctx_t *o = (ssh_extra_ctx_t *)ctx->user;
     if (o && o->c) {
         ssh_channel_send(o->c, o->remote_channel, &o->window, o->maxpacket, (const uint8_t *)data, len);
     }
+}
+
+static void ssh_extra_write(shell_ctx_t *ctx, const char *data, size_t len)
+{
+    ssh_convert_crlf(ctx, data, len, ssh_extra_write_raw);
 }
 
 static void ssh_puts(ssh_conn_t *c, const char *s)
