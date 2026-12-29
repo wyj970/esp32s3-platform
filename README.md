@@ -75,7 +75,7 @@ esp32s3-platform/
 ## 3. 功能总览
 
 ### 3.1 Shell（串口与 SSH 共用命令表）
-`help version free ps reboot uptime loglevel dmesg time wifi ping gpio i2c ls cat write rm mkdir df nvs svc passwd ssh user ota pkg app mqtt`
+`help version free ps reboot uptime loglevel dmesg time wifi ping gpio i2c pwd cd ls cat echo write mv rm mkdir clear df nvs svc passwd ssh user ota pkg app mqtt`
 
 ### 3.2 服务管理
 `svc list|start <n>|stop <n>|restart <n>|status <n>|enable <n>|disable <n>`

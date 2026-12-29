@@ -88,6 +88,7 @@ $py = "<python>"
 - 退出：输入 `exit` 或 `logout`，或按 Ctrl-D（空行时）；服务端发送 exit-status/EOF/CLOSE
 - `reboot` 会立刻重启（连接断开，约 10 秒后再连）
 - 同一时刻只服务一个 SSH 客户端；exec 模式执行完一条命令后连接关闭
+- 空闲保活：交互 shell 空闲约 10 秒时服务端会自动发送 SSH_MSG_IGNORE 保活包，避免路由器/NAT/WiFi 空闲超时断开；如仍断开可在客户端加 `ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 admin@<ip>`，并查看设备 `dmesg` 中 `ssh: shell session receive ended rc=...` 定位原因
 - 登录身份决定权限：`admin` 可用全部命令；`user` 只能执行查询/只读类命令（见 §2.7b），越权会返回 `permission denied (admin only)`（exit-status 126）；串口控制台默认 `admin`
 - 串口控制台与 SSH 同时操作时命令串行执行（全局互斥）
 
@@ -142,11 +143,20 @@ $py = "<python>"
 
 | 命令 | 含义 / 示例 |
 |---|---|
-| `ls [path]` | 列出目录内容（默认 `/storage`；目录带 `/`、文件带大小）；例 `ls /apps/webpanel` |
-| `cat <file>` | 输出文件内容（文本/二进制原样）；例 `cat /apps/webpanel/data/info.txt` |
-| `write <file> <text>` | 创建/覆盖文件并写入文本；例 `write /storage/note.txt hello` |
-| `rm <path>` | 删除文件或空目录；例 `rm /storage/note.txt` |
-| `mkdir <dir>` | 创建目录；例 `mkdir /storage/logs` |
+文件命令支持**绝对路径和相对路径**；每个 shell 会话有独立的当前目录（SSH 新连接默认 `/`，串口默认 `/`）；虚拟根目录 `/` 下显示 `storage/`（1MB）与 `apps/`（7MB），支持 `.` 与 `..`。
+
+| 命令 | 含义 / 示例 |
+|---|---|
+| `pwd` | 显示当前目录 |
+| `cd [dir]` | 切换当前目录；`cd` 无参数回到 `/`；支持 `cd ..`、`cd /apps/webpanel`、`cd webpanel`；目录不存在会报错 |
+| `ls [path]` | 列出目录（默认当前目录；`/` 显示 `apps/ storage/`；目录带 `/`、文件带大小）；例 `cd /apps/webpanel; ls` |
+| `cat <file>` | 输出文件内容（文本/二进制原样）；例 `cat manifest.json` |
+| `write <file> <text>` | 创建/覆盖文件并写入文本（admin）；例 `write note.txt hello` |
+| `mv <src> <dst>` | 重命名文件或目录（admin）；例 `mv a.txt b.txt` |
+| `rm <path>` | 删除文件或空目录（admin）；例 `rm b.txt` |
+| `mkdir <dir>` | 创建目录（admin）；例 `mkdir logs` |
+| `echo <text...>` | 打印文本到终端；例 `echo hello world` |
+| `clear` | 清屏（发送 ANSI 转义序列） |
 | `df` | 显示 LittleFS 分区容量/已用/剩余（storage 与 apps） |
 
 ### 2.5 NVS 键值存储
@@ -248,6 +258,8 @@ $py = "<python>"
 | `Connection refused` / 超时 | 设备未连上同一网络或仍在启动/重启（等 ~10 秒）；用串口 `wifi status` 确认 IP；确认 `svc status ssh` 为运行 |
 | 主机指纹不一致 | 设备 NVS 被擦除/重刷过会生成新主机密钥；串口 `ssh status` 查看新指纹；NVS 保留则指纹不变 |
 | 同时第二个 SSH 连不上 | 固件为单会话，先断开已有连接 |
+| 空闲几秒后连接断开 | 服务端已每 10 秒发送 SSH_MSG_IGNORE 保活；若仍断开，多为 WiFi/路由器空闲超时或设备掉线：客户端加 `-o ServerAliveInterval=15 -o ServerAliveCountMax=3`；设备 `dmesg` 查看 `ssh: shell session receive ended rc=...`、`STA disconnected` 等日志 |
+| 提示 `permission denied (admin only)` | 当前为 `user` 角色无权限；`cd/pwd/echo/clear/ls/cat/df` 等只读查询可用，`write/rm/mkdir/mv` 需 admin |
 | 修改端口后连不上 | 旧连接仍可用；新端口需 `svc restart ssh` 生效，旧连接会断开；忘记端口可用串口 `ssh port` 查看 |
 | exec 执行完就断开 | 设计如此（单 session，命令结束即关闭连接）；需要连续操作请用交互式 shell |
 | `reboot` 后连接断开 | 正常，等待约 10 秒重新连接 |

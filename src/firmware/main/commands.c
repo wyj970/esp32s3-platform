@@ -563,7 +563,12 @@ static int cmd_i2c(shell_ctx_t *ctx, int argc, char **argv)
 
 static int cmd_ls(shell_ctx_t *ctx, int argc, char **argv)
 {
-    const char *path = argc > 1 ? argv[1] : "/storage";
+    char path[SHELL_PATH_MAX];
+    shell_resolve_path(ctx, argc > 1 ? argv[1] : "", path, sizeof(path));
+    if (strcmp(path, "/") == 0) {
+        shell_ctx_puts(ctx, "d        -  apps/\nd        -  storage/\n");
+        return 0;
+    }
     DIR *d = opendir(path);
     if (!d) {
         shell_ctx_printf(ctx, "ls: cannot open '%s': errno %d\n", path, errno);
@@ -571,7 +576,7 @@ static int cmd_ls(shell_ctx_t *ctx, int argc, char **argv)
     }
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        char full[300];
+        char full[512];
         snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
         struct stat st;
         if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -592,9 +597,11 @@ static int cmd_cat(shell_ctx_t *ctx, int argc, char **argv)
         shell_ctx_puts(ctx, "usage: cat <file>\n");
         return 1;
     }
-    FILE *f = fopen(argv[1], "rb");
+    char path[SHELL_PATH_MAX];
+    shell_resolve_path(ctx, argv[1], path, sizeof(path));
+    FILE *f = fopen(path, "rb");
     if (!f) {
-        shell_ctx_printf(ctx, "cat: cannot open '%s'\n", argv[1]);
+        shell_ctx_printf(ctx, "cat: cannot open '%s'\n", path);
         return 1;
     }
     char buf[256];
@@ -614,9 +621,11 @@ static int cmd_write(shell_ctx_t *ctx, int argc, char **argv)
         shell_ctx_puts(ctx, "usage: write <file> <text>\n");
         return 1;
     }
-    FILE *f = fopen(argv[1], "wb");
+    char path[SHELL_PATH_MAX];
+    shell_resolve_path(ctx, argv[1], path, sizeof(path));
+    FILE *f = fopen(path, "wb");
     if (!f) {
-        shell_ctx_printf(ctx, "write: cannot open '%s'\n", argv[1]);
+        shell_ctx_printf(ctx, "write: cannot open '%s'\n", path);
         return 1;
     }
     size_t len = strlen(argv[2]);
@@ -626,7 +635,63 @@ static int cmd_write(shell_ctx_t *ctx, int argc, char **argv)
         shell_ctx_puts(ctx, "write failed\n");
         return 1;
     }
-    shell_ctx_printf(ctx, "wrote %u byte(s) to %s\n", (unsigned)len, argv[1]);
+    shell_ctx_printf(ctx, "wrote %u byte(s) to %s\n", (unsigned)len, path);
+    return 0;
+}
+
+static int cmd_cd(shell_ctx_t *ctx, int argc, char **argv)
+{
+    char path[SHELL_PATH_MAX];
+    shell_resolve_path(ctx, argc > 1 ? argv[1] : "/", path, sizeof(path));
+    if (strcmp(path, "/") != 0) {
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            shell_ctx_printf(ctx, "cd: no such directory: %s\n", path);
+            return 1;
+        }
+    }
+    strlcpy(ctx->cwd, path, sizeof(ctx->cwd));
+    return 0;
+}
+
+static int cmd_pwd(shell_ctx_t *ctx, int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    shell_ctx_printf(ctx, "%s\n", ctx->cwd[0] ? ctx->cwd : "/");
+    return 0;
+}
+
+static int cmd_echo(shell_ctx_t *ctx, int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        shell_ctx_printf(ctx, "%s%s", i > 1 ? " " : "", argv[i]);
+    }
+    shell_ctx_puts(ctx, "\n");
+    return 0;
+}
+
+static int cmd_clear(shell_ctx_t *ctx, int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    shell_ctx_puts(ctx, "\x1b[2J\x1b[H");
+    return 0;
+}
+
+static int cmd_mv(shell_ctx_t *ctx, int argc, char **argv)
+{
+    if (argc < 3) {
+        shell_ctx_puts(ctx, "usage: mv <src> <dst>\n");
+        return 1;
+    }
+    char src[SHELL_PATH_MAX], dst[SHELL_PATH_MAX];
+    shell_resolve_path(ctx, argv[1], src, sizeof(src));
+    shell_resolve_path(ctx, argv[2], dst, sizeof(dst));
+    if (rename(src, dst) != 0) {
+        shell_ctx_printf(ctx, "mv: '%s' -> '%s' failed: errno %d\n", src, dst, errno);
+        return 1;
+    }
     return 0;
 }
 
@@ -636,12 +701,18 @@ static int cmd_rm(shell_ctx_t *ctx, int argc, char **argv)
         shell_ctx_puts(ctx, "usage: rm <file>\n");
         return 1;
     }
-    int r = unlink(argv[1]);
+    char path[SHELL_PATH_MAX];
+    shell_resolve_path(ctx, argv[1], path, sizeof(path));
+    if (strcmp(path, "/") == 0 || strcmp(path, "/storage") == 0 || strcmp(path, "/apps") == 0) {
+        shell_ctx_puts(ctx, "rm: refusing to remove a system directory\n");
+        return 1;
+    }
+    int r = unlink(path);
     if (r != 0) {
-        r = rmdir(argv[1]);
+        r = rmdir(path);
     }
     if (r != 0) {
-        shell_ctx_printf(ctx, "rm: %s: errno %d\n", argv[1], errno);
+        shell_ctx_printf(ctx, "rm: %s: errno %d\n", path, errno);
         return 1;
     }
     return 0;
@@ -653,8 +724,10 @@ static int cmd_mkdir(shell_ctx_t *ctx, int argc, char **argv)
         shell_ctx_puts(ctx, "usage: mkdir <dir>\n");
         return 1;
     }
-    if (mkdir(argv[1], 0755) != 0) {
-        shell_ctx_printf(ctx, "mkdir: %s: errno %d\n", argv[1], errno);
+    char path[SHELL_PATH_MAX];
+    shell_resolve_path(ctx, argv[1], path, sizeof(path));
+    if (mkdir(path, 0755) != 0) {
+        shell_ctx_printf(ctx, "mkdir: %s: errno %d\n", path, errno);
         return 1;
     }
     return 0;
@@ -911,11 +984,16 @@ static const shell_cmd_t s_cmds[] = {
     {"ping", "ICMP ping", "<host> [count]", cmd_ping},
     {"gpio", "GPIO get/set/mode", "<subcmd> <pin> ...", cmd_gpio},
     {"i2c", "I2C scan/read/write", "<subcmd> ...", cmd_i2c},
-    {"ls", "list directory (default /storage)", "[path]", cmd_ls},
+    {"ls", "list directory (default: current dir)", "[path]", cmd_ls},
+    {"cd", "change current directory", "[dir]", cmd_cd},
+    {"pwd", "print working directory", "", cmd_pwd},
+    {"echo", "print text", "<text...>", cmd_echo},
+    {"clear", "clear terminal screen", "", cmd_clear},
     {"cat", "print file contents", "<file>", cmd_cat},
     {"write", "write text to a file", "<file> <text>", cmd_write, SHELL_ROLE_ADMIN},
     {"rm", "remove file or empty directory", "<path>", cmd_rm, SHELL_ROLE_ADMIN},
     {"mkdir", "create directory", "<dir>", cmd_mkdir, SHELL_ROLE_ADMIN},
+    {"mv", "rename file or directory", "<src> <dst>", cmd_mv, SHELL_ROLE_ADMIN},
     {"df", "show LittleFS usage", "", cmd_df},
     {"nvs", "NVS get/set/erase", "<subcmd> ...", cmd_nvs, SHELL_ROLE_ADMIN},
     {"svc", "service manager", "<subcmd> ...", cmd_svc, SHELL_ROLE_ADMIN},

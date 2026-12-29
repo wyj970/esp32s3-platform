@@ -67,6 +67,48 @@ void shell_ctx_puts(shell_ctx_t *ctx, const char *s)
     ctx->write(ctx, s, strlen(s));
 }
 
+void shell_resolve_path(shell_ctx_t *ctx, const char *in, char *out, size_t cap)
+{
+    char tmp[SHELL_PATH_MAX * 2];
+    const char *base = (ctx && ctx->cwd[0]) ? ctx->cwd : "/";
+    if (!in || !in[0]) {
+        snprintf(tmp, sizeof(tmp), "%s", base);
+    } else if (in[0] == '/') {
+        snprintf(tmp, sizeof(tmp), "%s", in);
+    } else {
+        snprintf(tmp, sizeof(tmp), "%s/%s", base, in);
+    }
+    char *parts[32];
+    int np = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(tmp, "/", &save); tok && np < 32; tok = strtok_r(NULL, "/", &save)) {
+        if (strcmp(tok, ".") == 0) {
+            continue;
+        }
+        if (strcmp(tok, "..") == 0) {
+            if (np > 0) np--;
+            continue;
+        }
+        parts[np++] = tok;
+    }
+    size_t off = 0;
+    if (cap < 2) {
+        if (cap) out[0] = 0;
+        return;
+    }
+    out[off++] = '/';
+    for (int i = 0; i < np; i++) {
+        int n = snprintf(out + off, cap - off, "%s%s", i ? "/" : "", parts[i]);
+        if (n < 0) break;
+        if ((size_t)n >= cap - off) {
+            off = cap - 1;
+            break;
+        }
+        off += (size_t)n;
+    }
+    out[off] = 0;
+}
+
 int shell_parse_int(const char *s, long *out)
 {
     if (!s || !*s) {
@@ -227,6 +269,7 @@ esp_err_t shell_serial_start(void)
     s_serial_ctx.is_ssh = false;
     s_serial_ctx.username = "admin";
     s_serial_ctx.role = SHELL_ROLE_ADMIN;
+    strlcpy(s_serial_ctx.cwd, "/", sizeof(s_serial_ctx.cwd));
 
     for (int i = 0; i < s_cmd_count; i++) {
         register_console_cmd(s_cmds[i]);

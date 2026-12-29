@@ -11,6 +11,7 @@ typedef int (*shell_cmd_fn_t)(shell_ctx_t *ctx, int argc, char **argv);
 
 #define SHELL_ROLE_USER 0
 #define SHELL_ROLE_ADMIN 1
+#define SHELL_PATH_MAX 128
 
 typedef struct {
     const char *name;
@@ -26,7 +27,12 @@ struct shell_ctx {
     bool is_ssh;
     const char *username; /* login name ("admin" for the serial console) */
     int role;             /* SHELL_ROLE_USER or SHELL_ROLE_ADMIN */
+    char cwd[SHELL_PATH_MAX]; /* current directory, POSIX-style ("/" or "/storage", "/apps/...") */
 };
+
+/* Resolve an absolute/relative path against ctx->cwd, normalizing "." and "..".
+ * Empty/NULL "in" resolves to the current directory. Output always starts with '/'. */
+void shell_resolve_path(shell_ctx_t *ctx, const char *in, char *out, size_t cap);
 
 void shell_ctx_puts(shell_ctx_t *ctx, const char *s);
 void shell_ctx_printf(shell_ctx_t *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));

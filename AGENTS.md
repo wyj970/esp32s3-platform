@@ -110,7 +110,7 @@ apps      data spiffs  0x900000  0x700000 (7M, LittleFS 挂 /apps)
 - 默认 SSH 密码 `esp32s3`（首启写入 pass blob；`ssh_has_custom_password()` 仅比较）
 
 ### 5.4 命令一览（main/commands.c + 各组件自注册）
-系统 `help version free ps reboot uptime loglevel dmesg time`；网络 `wifi ping mqtt`；硬件 `gpio i2c`；文件 `ls cat write rm mkdir df`；`nvs`；`svc`；`passwd ssh user`；`ota <url>|status`；`pkg ...`；`app run|stop|list|status`。
+系统 `help version free ps reboot uptime loglevel dmesg time`；网络 `wifi ping mqtt`；硬件 `gpio i2c`；文件 `pwd cd ls cat echo write mv rm mkdir clear df`（支持相对路径/`..`，`shell_ctx_t.cwd` 每会话独立，默认 `/` 虚拟根显示 `apps/ storage/`，`shell_resolve_path` 在 shell.c）；`nvs`；`svc`；`passwd ssh user`；`ota <url>|status`；`pkg ...`；`app run|stop|list|status`。
 
 **角色权限**：`min_role` 设为 1（admin）的命令：reboot loglevel write rm mkdir nvs svc ssh mqtt pkg ota user；子命令级检查：wifi 仅 status/scan 允许 user，gpio 仅 get 允许，i2c 仅 scan/read 允许，app 仅 list/status 允许；passwd 任何登录用户可改自己密码；串口 ctx role=admin。
 
@@ -139,7 +139,7 @@ payload: 重复 [u16 type(0=file,1=dir) | u16 path_len | u32 data_len | path(byt
 - **加密**：SSH 二进制包长度字段 `packet_length` **也被加密**（AES-CTR 从字节 0 开始加密整包，总长按 16 字节对齐；MAC 覆盖明文 seq||packet_length||padding_length||payload||padding）；CTR 每包从块边界重新开始（mbedtls_aes_crypt_ctr nc_off=0 每包调用，丢弃未用 key stream）
 - 密钥派生 KDF：`HASH(mpint(K)||H||letter||session_id)`，A/B=IV c2s/s2c，C/D=key c2s/s2c，E/F=MAC key c2s/s2c；发送 NEWKEYS 后激活 tx，收到客户端 NEWKEYS 后激活 rx
 - KEXINIT name-list 大小可达 400+ 字节（OpenSSH 列表很长）→ 用指针+长度 `nl_has/nl_first_is` 在原始数据上扫描，不能截断复制到小缓冲区；`conn->i_c` 4096B
-- tcp 套接字：SO_RCVTIMEO 200ms、SO_SNDTIMEO 1s、TCP_NODELAY；shell 交互用 select(100ms) + `ssh_recv_packet`；Ctrl-D/`exit`/`logout` 置 `exit_requested`，**处理 CHANNEL_DATA 的 for 循环后必须检查 exit_requested 并 break 外层 while**，否则不发送 exit-status/EOF/CLOSE
+- tcp 套接字：SO_RCVTIMEO 200ms、SO_SNDTIMEO 1s、TCP_NODELAY；shell 交互用 select(100ms) + `ssh_recv_packet`；**空闲保活**：交互 shell 中超过 10s 未收到客户端数据则发送 `SSH_MSG_IGNORE('ka')`（`ssh_send_keepalive`），避免路由器/NAT/WiFi 空闲断开；`ssh_recv_packet` 失败时打印 `shell session receive ended rc=...`；Ctrl-D/`exit`/`logout` 置 `exit_requested`，**处理 CHANNEL_DATA 的 for 循环后必须检查 exit_requested 并 break 外层 while**，否则不发送 exit-status/EOF/CLOSE
 - 认证：先 SERVICE_REQUEST→SERVICE_ACCEPT "ssh-userauth"；method "none"/其它 → USERAUTH_FAILURE("password")；password 调用 `auth_check(user,pw,&role)`：**用户名必须存在且密码匹配**（用户不存在或密码错都失败）；成功后把 `c->username/c->role` 写入 `shell_ctx_t`（serial ctx 固定 admin/admin）；`ssh_set_password`/`ssh_verify_password`/`ssh_has_custom_password` 现在只是 admin 用户的 auth 包装
 - 会话：单 channel id 0；pty-req → 本地回显/行编辑；shell → `shell_exec_line(ctx)`；exec → 执行一次后发 exit-status/EOF/CLOSE 并断连；`ssh_svc_stop` 在 SSH 自身任务内调用时只置 stop 标志不等待（避免自锁死），外部调用等待 `s_running=false`（4s）
 - 调试：`src/tools/ssh_test.py`（paramiko 全流程）、`src/tools/ssh_exec.py <host> <user> <pass> <cmd>...`、`ssh_reboot.py`；串口侧用 `serial_monitor.py` 抓 `ssh:` 日志

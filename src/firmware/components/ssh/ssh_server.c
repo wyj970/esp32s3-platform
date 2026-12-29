@@ -1364,6 +1364,16 @@ static int handle_global_request(ssh_conn_t *c, uint8_t *pl, size_t plen)
     return 0;
 }
 
+static void ssh_send_keepalive(ssh_conn_t *c)
+{
+    uint8_t buf[32];
+    wb_t wb;
+    wb_init(&wb, buf, sizeof(buf));
+    wb_u8(&wb, SSH_MSG_IGNORE);
+    wb_cstr(&wb, "ka");
+    ssh_send_packet(c, buf, wb.len);
+}
+
 static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
 {
     static char line[256];
@@ -1371,6 +1381,7 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
     c->shell_active = true;
     ssh_puts(c, "\r\nESP32-S3 Platform Shell (esp32s3-platform v0.1.0)\r\nType 'help' for commands.\r\n\r\n");
     ssh_puts(c, "esp32s3> ");
+    int64_t last_rx_us = esp_timer_get_time();
 
     while (!s_stop && c->channel_open) {
         fd_set rfds;
@@ -1382,17 +1393,25 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
             if (errno == EINTR) {
                 continue;
             }
+            ESP_LOGW(TAG, "select failed errno=%d", errno);
             break;
         }
         if (r == 0) {
+            /* keep NAT / WiFi / router idle timers alive while the terminal is idle */
+            if ((esp_timer_get_time() - last_rx_us) / 1000 >= 10000) {
+                ssh_send_keepalive(c);
+                last_rx_us = esp_timer_get_time();
+            }
             continue;
         }
         uint8_t *pl;
         size_t plen;
         int rc = ssh_recv_packet(c, &pl, &plen, 3000);
         if (rc != 0) {
+            ESP_LOGW(TAG, "shell session receive ended rc=%d", rc);
             break;
         }
+        last_rx_us = esp_timer_get_time();
         if (plen == 0) {
             continue;
         }
@@ -1529,6 +1548,7 @@ static int ssh_connection_loop(ssh_conn_t *c)
         .is_ssh = true,
         .username = c->username,
         .role = c->role,
+        .cwd = "/",
     };
     uint32_t exit_code = 0;
     while (!s_stop) {
