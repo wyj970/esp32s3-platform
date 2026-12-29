@@ -563,10 +563,32 @@ static int cmd_i2c(shell_ctx_t *ctx, int argc, char **argv)
 
 static int cmd_ls(shell_ctx_t *ctx, int argc, char **argv)
 {
+    bool long_fmt = false, show_all = false;
+    const char *arg_path = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-' && argv[i][1]) {
+            for (char *p = argv[i] + 1; *p; p++) {
+                if (*p == 'l') {
+                    long_fmt = true;
+                } else if (*p == 'a') {
+                    show_all = true;
+                } else {
+                    shell_ctx_printf(ctx, "ls: invalid option -- '%c'\n", *p);
+                    return 1;
+                }
+            }
+        } else {
+            arg_path = argv[i];
+        }
+    }
     char path[SHELL_PATH_MAX];
-    shell_resolve_path(ctx, argc > 1 ? argv[1] : "", path, sizeof(path));
+    shell_resolve_path(ctx, arg_path ? arg_path : "", path, sizeof(path));
     if (strcmp(path, "/") == 0) {
-        shell_ctx_puts(ctx, "d        -  apps/\nd        -  storage/\n");
+        if (long_fmt) {
+            shell_ctx_puts(ctx, "drwxr-xr-x 1 root root        - apps\ndrwxr-xr-x 1 root root        - storage\n");
+        } else {
+            shell_ctx_puts(ctx, "apps  storage\n");
+        }
         return 0;
     }
     DIR *d = opendir(path);
@@ -575,19 +597,35 @@ static int cmd_ls(shell_ctx_t *ctx, int argc, char **argv)
         return 1;
     }
     struct dirent *e;
+    bool first = true;
     while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
+            continue;
+        }
+        if (!show_all && e->d_name[0] == '.') {
+            continue;
+        }
         char full[512];
         snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
         struct stat st;
-        if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
-            shell_ctx_printf(ctx, "d %8s  %s/\n", "-", e->d_name);
-        } else if (stat(full, &st) == 0) {
-            shell_ctx_printf(ctx, "- %8ld  %s\n", (long)st.st_size, e->d_name);
+        bool ok = (stat(full, &st) == 0);
+        if (long_fmt) {
+            if (ok && S_ISDIR(st.st_mode)) {
+                shell_ctx_printf(ctx, "drwxr-xr-x 1 root root %8s %s\n", "-", e->d_name);
+            } else if (ok) {
+                shell_ctx_printf(ctx, "-rw-r--r-- 1 root root %8ld %s\n", (long)st.st_size, e->d_name);
+            } else {
+                shell_ctx_printf(ctx, "?--------- 1 root root %8s %s\n", "-", e->d_name);
+            }
         } else {
-            shell_ctx_printf(ctx, "? %8s  %s\n", "-", e->d_name);
+            shell_ctx_printf(ctx, "%s%s", first ? "" : "  ", e->d_name);
         }
+        first = false;
     }
     closedir(d);
+    if (!long_fmt && !first) {
+        shell_ctx_puts(ctx, "\n");
+    }
     return 0;
 }
 
