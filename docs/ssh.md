@@ -84,7 +84,8 @@ $py = "<python>"
 
 ### 1.5 交互式 shell 操作
 
-- 提示符 `esp32s3> `；支持退格（Backspace/0x7f）、Ctrl-C 取消当前行
+- 提示符为 `<用户>@esp32s3:<当前目录>> `，显示完整绝对路径并随 `cd` 实时变化（SSH 新连接默认 `/`）：`admin@esp32s3:/> ` → `cd /apps` → `admin@esp32s3:/apps> ` → `cd webpanel` → `admin@esp32s3:/apps/webpanel> `；串口控制台仍为静态 `esp32s3> `
+- 支持退格（Backspace/0x7f）、Ctrl-C 取消当前行
 - 退出：输入 `exit` 或 `logout`，或按 Ctrl-D（空行时）；服务端发送 exit-status/EOF/CLOSE
 - `reboot` 会立刻重启（连接断开，约 10 秒后再连）
 - 同一时刻只服务一个 SSH 客户端；exec 模式执行完一条命令后连接关闭
