@@ -1458,13 +1458,22 @@ static void ssh_send_keepalive(ssh_conn_t *c)
     ssh_send_packet(c, buf, wb.len);
 }
 
+static void ssh_send_prompt(ssh_conn_t *c, shell_ctx_t *sctx)
+{
+    char prompt[220];
+    const char *user = (sctx->username && sctx->username[0]) ? sctx->username : "admin";
+    const char *cwd = (sctx->cwd[0] && sctx->cwd[0] == '/') ? sctx->cwd : "/";
+    snprintf(prompt, sizeof(prompt), "%s@esp32s3:%s> ", user, cwd);
+    ssh_puts(c, prompt);
+}
+
 static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
 {
     static char line[256];
     size_t llen = 0;
     c->shell_active = true;
     ssh_puts(c, "\r\nESP32-S3 Platform Shell (esp32s3-platform v0.1.0)\r\nType 'help' for commands.\r\n\r\n");
-    ssh_puts(c, "esp32s3> ");
+    ssh_send_prompt(c, sctx);
     int64_t last_rx_us = esp_timer_get_time();
 
     while (!s_stop && c->channel_open) {
@@ -1534,7 +1543,7 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
                         if (s_stop) {
                             break;
                         }
-                        ssh_puts(c, "esp32s3> ");
+                        ssh_send_prompt(c, sctx);
                     } else if (ch == 0x7f || ch == 0x08) {
                         if (llen > 0) {
                             llen--;
@@ -1542,7 +1551,8 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
                         }
                     } else if (ch == 0x03) {
                         llen = 0;
-                        ssh_puts(c, "^C\r\nesp32s3> ");
+                        ssh_puts(c, "^C\r\n");
+                        ssh_send_prompt(c, sctx);
                     } else if (ch == 0x04) {
                         if (llen == 0) {
                             c->exit_requested = true;
