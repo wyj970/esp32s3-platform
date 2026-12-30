@@ -11,3 +11,13 @@ store/keys/
 
 # runtime logs / broker logs
 backups/*.log
+
+# local device backups / sensitive dumps (never publish)
+backups/
+*.log
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

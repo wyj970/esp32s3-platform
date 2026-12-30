@@ -1,7 +1,7 @@
 # ESP32-S3 烧录说明
 
 本文说明如何把本项目的固件烧录到设备（ESP32-S3，16MB Flash / 8MB PSRAM，COMx USB-Serial/JTAG），
-包括烧录文件选择、常规烧录、编译后烧录、OTA 升级、恢复原小智固件以及常见问题。
+包括烧录文件选择、常规烧录、编译后烧录、OTA 升级以及常见问题。
 
 ---
 
@@ -42,7 +42,7 @@
 
 - 设备通过 USB 连接电脑，**原生 USB-Serial/JTAG** 串口为 `COMx`（VID:PID `303A:1001`，MAC `aa:bb:cc:dd:ee:ff`）；`COM8` 是 CH340，不用它。
 - Python 使用 Anaconda 环境 `esp-idf`：`<python>`（已装 esptool 4.14.0）。
-- **先备份原固件**：`backups/local_backup.bin` 是刷本项目前的小智 1.9.2 整片 16MB 备份（含 NVS），恢复方法见 `backups/README.md`。
+- **先备份原设备固件**：刷机前建议自行用 `src/tools/backup_flash.py` 备份整片 Flash 与 NVS；备份文件仅本地保存，不随开源仓库发布。
 - 烧录期间不要同时打开串口监视器/串口助手占用 COMx；烧录完成后设备自动复位。
 - ⚠️ 打开 COMx 会触发芯片复位（属正常现象）。
 
@@ -142,15 +142,9 @@ $py = "<python>"
 
 ---
 
-## 7. 恢复原小智固件
+## 7. 恢复原设备固件
 
-原始整片备份：`backups/local_backup.bin`（16MB，SHA-256 `d4a232ce…ec41`），恢复会覆盖当前平台固件（NVS/分区表/应用全部回到小智时代）：
-
-```powershell
-$py = "<python>"
-& $py -m esptool --chip esp32s3 --port COMx --baud 460800 write_flash 0x0 backups\local_backup.bin
-```
-详见 `backups/README.md`。
+原设备整片备份仅由开发者本地保存（`backups/` 已在 `.gitignore` 中忽略，不随仓库发布）。如你自行备份过原 Flash，可用 `esptool write_flash 0x0 <你的备份.bin>` 恢复；恢复会覆盖当前平台固件、NVS 和分区表。
 
 ---
 

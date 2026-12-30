@@ -23,7 +23,7 @@ src/tools/                    idf.ps1 espkg.py mkrepo.py serve_store.ps1 build_w
                               ssh_exec.py ssh_test.py ssh_reboot.py serial_console.py serial_monitor.py
                               backup_flash.py
 store/       index.json, packages/*.espkg, fw/esp32s3-platform.bin, keys/ed25519.key（演示私钥，hex 32B）
-backups/     local_backup.bin + nvs + partition_table + README.md（原小智备份/恢复）
+backups/     （仅本地保留，已 gitignore，不随开源仓库发布）
 docs/design/ 原 4 份中文设计文档
 ```
 
@@ -54,7 +54,7 @@ docs/design/ 原 4 份中文设计文档
 
 - ESP32-S3 rev v0.2，240MHz，16MB Flash（QIO 80MHz，bootloader 在 0x0），8MB Octal PSRAM 80MHz（AP_3v3）
 - 引脚（bread-compact-wifi）：I2C SDA=41 SCL=42（OLED 0x3C 但实际未接/无响应），LED=48，BOOT=0，TOUCH=47，VOL+/−=40/39，LAMP=18；I2S MIC WS=4 SCK=5 DIN=6，SPK DOUT=7 BCLK=15 LRCK=16
-- 原固件 xiaozhi 1.9.2 整片备份在 `backups/`（SHA-256 `d4a232ce…ec41`）。`tools/backup_flash.py` 用 32KB 分块+MD5 校验+重连方式备份（USB-JTAG 大块 read_flash 会丢包）
+- 原设备整片备份仅本地保留（`backups/` 已 gitignore，不随开源仓库发布）。`tools/backup_flash.py` 用 32KB 分块+MD5 校验+重连方式备份（USB-JTAG 大块 read_flash 会丢包）
 - 当前安装应用：webpanel@1.0.0、gpioapp@1.1.0、bootlog@1.0.0（autostart）、wasiapp@1.0.0
 
 ## 4. 分区表（`src/firmware/partitions.csv`，16MB）
@@ -210,7 +210,7 @@ payload: 重复 [u16 type(0=file,1=dir) | u16 path_len | u32 data_len | path(byt
 - 曾踩坑：FinalShell 解析空/错输出会在客户端抛 `NullPointerException: Cannot invoke "String.equals(Object)" because "<parameter1>" is null`（不是设备崩溃）。
 - **FinalShell 左侧系统信息面板数据来源**：`ty_0` 通过 exec 每秒发 `export LANG="en_US";export LANGUAGE="en_US";export LC_ALL="en_US";free;echo finalshell_separator;uptime;echo finalshell_separator;cat /proc/net/dev;echo finalshell_separator;df;echo finalshell_separator;sleep 1;...`（两轮采样）；`运行/负载` 来自 uptime、`内存/交换` 来自 free、磁盘来自 df、网络来自 /proc/net/dev。**CPU 百分比**来自 `CB` 监控线程：它往主交互 shell 注入 `set +o history;` 和 `export LANG="en_US";...;top`，然后由终端屏幕缓冲抓 `%Cpu(s): ... id,` 的空闲率并写回 `Ty.KV`（`KV.g(float)`/`KV.x(float)`）。因此固件必须有标准 `top` 命令输出（`%Cpu(s)` 行含 ` id,`、`KiB Mem`/`KiB Swap` 行、进程表 PID/USER/RES/%CPU/%MEM/COMMAND），且主交互 shell 支持 `export`（no-op）、`sleep`、`;` 命令链和足够长的行缓冲（CB 命令 244~256 字节）。曾因没有 `top` 导致 CPU 永远 0%，其余内存/负载正常；修好 ps 输出对齐（W_ 解析器按 trim 后第 53 列截 COMMAND，任务名短会 StringIndexOutOfBounds）后整个面板才开始刷新。命令：`top`/`free`/`uptime`/`uname`/`ip`/`getconf`/`ss`/`netstat`/`export`/`sleep` + 虚拟 `/proc/stat` `/proc/meminfo` `/proc/cpuinfo` `/proc/net/dev` `/proc/net/tcp` `/etc/passwd` `/etc/issue` `/etc/os-release`。
 - 未完成/可选：WASI 文件系统预打开替代方案；更多示例 app（WASM Web 面板/MQTT 桥/定时任务）；WASM 应用并发与资源配额；商店页展示运行状态；GUI 打包 exe；OTA 版本号对比与回滚；SSH 防爆破/HTTPS/索引签名；Web 文件接口/API 目前无认证（仅限局域网，按需加 HTTP 认证）
-- 注意：`backups/README.md` 记录了原小智 Flash 的恢复命令（`esptool write_flash 0x0 backups\local_backup.bin`）
+- 注意：原设备备份与恢复说明不随开源仓库发布；如需恢复请使用自己本地保存的备份
 
 ### Ubuntu-like shell (P0/P1/P2)
 - Parser (`components/shell/shell.c`): supports `;`, `&&`, `||`, pipes `|`, redirection `> >> <`, `$VAR`/`${VAR}` expansion, tilde `~`, `*`/`?` globbing (virtual `/`, `/etc`, `/proc`, `/dev` included), per-session `export` env (USER/HOME/PWD/LANG/PATH/SHELL/TERM defaults), lock-free `sleep`/`time` so FinalShell polling is not blocked.

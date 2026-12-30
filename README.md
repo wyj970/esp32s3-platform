@@ -46,7 +46,7 @@ esp32s3-platform/
 │   ├── packages/*.espkg      已发布应用包（webpanel/gpioapp/bootlog/wasiapp）
 │   ├── fw/esp32s3-platform.bin  OTA 镜像目录
 │   └── keys/ed25519.key      Ed25519 私钥（32 字节 hex，注意保密）
-├── backups/                  原小智固件整片 16MB Flash 备份 + 恢复说明（README.md）
+├── backups/                  (本地保留，已 gitignore，不随开源仓库发布)
 └── docs/
     ├── flash.md            烧录说明（烧录文件选择/烧录/OTA/恢复原厂/排障）
     ├── ssh.md              SSH 连接与命令手册
@@ -155,7 +155,7 @@ cd flash
 .\flash.ps1 -NoMerged              # 分别写 0x0/0x8000/0xf000/0x20000
 ```
 或手动：`python -m esptool --chip esp32s3 --port COMx --baud 460800 write_flash 0x0 flash\merged-firmware.bin`
-刷机前请确认 `backups/local_backup.bin`（原小智固件，恢复方法见 `backups/README.md`）；注意 `flash.ps1` 使用 Anaconda 环境 `esp-idf` 的 Python `<python>`。
+刷机前请自行备份原设备的整片 Flash / NVS（备份文件不随仓库发布）；注意 `flash.ps1` 使用 Anaconda 环境 `esp-idf` 的 Python `<python>`。
 
 ### 4.2 编译（ESP-IDF v5.5.7 工具链在 `<ESP-IDF>`，Python 用 Anaconda 环境 `esp-idf`：`<python>`）
 ```powershell
@@ -244,7 +244,7 @@ powershell -ExecutionPolicy Bypass -File src\tools\espman_gui.ps1   # WinForms G
 - **WASM**：快速解释器对大模块不支持（已用经典解释器）；WASI 文件系统预打开（fopen）在 ESP-IDF port 不生效，存储用 `host_kv_*`；单应用运行槽（同一时刻仅 1 个应用）；无应用级资源配额
 - **WASM 编译**：需要 `ziglang` pip 包（示例 freestanding 与 WASI 均可用）；WASI 默认 16MB 栈需 `-Wl,-z,stack-size=131072`
 - **OTA**：无版本号对比/签名/回滚策略；依赖 HTTP 可访问
-- **其他**：OLED 仍未接/未驱动（I2C scan 0 设备）；`espman_gui.ps1` 仅做过语法校验；小智固件未合并（整片备份在 `backups/`）
+- **其他**：OLED 仍未接/未驱动（I2C scan 0 设备）；`espman_gui.ps1` 仅做过语法校验；原小智固件未合并；本地备份不入库
 - 后续可选：WASI 文件方案、更多示例 app（Web 面板/MQTT 桥/定时任务）、商店展示运行状态、GUI 打包 exe
 
 ## 最新功能（Ubuntu 风格 Shell / 网页 / 硬件页 / 实时 GPIO）
@@ -268,3 +268,13 @@ powershell -ExecutionPolicy Bypass -File src\tools\espman_gui.ps1   # WinForms G
 - 页面引脚“低/高”用于输出控制；“输入/读”按钮已移除，固定输入引脚和通用 GPIO 的电平自动刷新/实时推送。
 - 物理 BOOT 键（GPIO0）运行中按下只拉低电平，页面实时显示；RST（EN）会复位芯片，页面 WebSocket 会断开并在设备重启后自动重连。
 - LittleFS 文件 mtime 仍可能显示 1970；`loadavg` 为近似值，`/proc/net/dev` 为占位数据。
+
+---
+
+## 开源说明 / License
+
+- 本项目源码采用 **MIT License**（见 `LICENSE`）。
+- 第三方组件（ESP-IDF、WAMR、LittleFS、TweetNaCl 等）遵循各自许可证，详见 `THIRD_PARTY_NOTICES.md`。
+- 安全提示与漏洞报告方式见 `SECURITY.md`。
+- 仓库中不包含任何真实设备备份、WiFi 密码、SSH 私钥或 Ed25519 签名私钥；示例固件/应用包仅用于演示，**部署前请修改默认密码 `esp32s3` 并使用 `espkg.py keygen` 重新生成签名密钥**。
+- 文档中的 IP、SSID、MAC、主机密钥指纹均为示例值，请按实际环境替换。
