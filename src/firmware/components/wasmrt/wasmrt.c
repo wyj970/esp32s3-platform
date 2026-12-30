@@ -107,7 +107,7 @@ static int32_t host_gpio_mode(wasm_exec_env_t env, int32_t pin, int32_t mode)
     };
     switch (mode) {
     case 0: cfg.mode = GPIO_MODE_INPUT; break;
-    case 1: cfg.mode = GPIO_MODE_OUTPUT; break;
+    case 1: cfg.mode = GPIO_MODE_INPUT_OUTPUT; break;
     case 2: cfg.mode = GPIO_MODE_INPUT; cfg.pull_up_en = GPIO_PULLUP_ENABLE; break;
     case 3: cfg.mode = GPIO_MODE_INPUT; cfg.pull_down_en = GPIO_PULLDOWN_ENABLE; break;
     default: return -2;

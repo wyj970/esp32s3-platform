@@ -211,3 +211,32 @@ payload: 重复 [u16 type(0=file,1=dir) | u16 path_len | u32 data_len | path(byt
 - **FinalShell 左侧系统信息面板数据来源**：`ty_0` 通过 exec 每秒发 `export LANG="en_US";export LANGUAGE="en_US";export LC_ALL="en_US";free;echo finalshell_separator;uptime;echo finalshell_separator;cat /proc/net/dev;echo finalshell_separator;df;echo finalshell_separator;sleep 1;...`（两轮采样）；`运行/负载` 来自 uptime、`内存/交换` 来自 free、磁盘来自 df、网络来自 /proc/net/dev。**CPU 百分比**来自 `CB` 监控线程：它往主交互 shell 注入 `set +o history;` 和 `export LANG="en_US";...;top`，然后由终端屏幕缓冲抓 `%Cpu(s): ... id,` 的空闲率并写回 `Ty.KV`（`KV.g(float)`/`KV.x(float)`）。因此固件必须有标准 `top` 命令输出（`%Cpu(s)` 行含 ` id,`、`KiB Mem`/`KiB Swap` 行、进程表 PID/USER/RES/%CPU/%MEM/COMMAND），且主交互 shell 支持 `export`（no-op）、`sleep`、`;` 命令链和足够长的行缓冲（CB 命令 244~256 字节）。曾因没有 `top` 导致 CPU 永远 0%，其余内存/负载正常；修好 ps 输出对齐（W_ 解析器按 trim 后第 53 列截 COMMAND，任务名短会 StringIndexOutOfBounds）后整个面板才开始刷新。命令：`top`/`free`/`uptime`/`uname`/`ip`/`getconf`/`ss`/`netstat`/`export`/`sleep` + 虚拟 `/proc/stat` `/proc/meminfo` `/proc/cpuinfo` `/proc/net/dev` `/proc/net/tcp` `/etc/passwd` `/etc/issue` `/etc/os-release`。
 - 未完成/可选：WASI 文件系统预打开替代方案；更多示例 app（WASM Web 面板/MQTT 桥/定时任务）；WASM 应用并发与资源配额；商店页展示运行状态；GUI 打包 exe；OTA 版本号对比与回滚；SSH 防爆破/HTTPS/索引签名；Web 文件接口/API 目前无认证（仅限局域网，按需加 HTTP 认证）
 - 注意：`backups/README.md` 记录了原小智 Flash 的恢复命令（`esptool write_flash 0x0 backups\local_backup.bin`）
+
+### Ubuntu-like shell (P0/P1/P2)
+- Parser (`components/shell/shell.c`): supports `;`, `&&`, `||`, pipes `|`, redirection `> >> <`, `$VAR`/`${VAR}` expansion, tilde `~`, `*`/`?` globbing (virtual `/`, `/etc`, `/proc`, `/dev` included), per-session `export` env (USER/HOME/PWD/LANG/PATH/SHELL/TERM defaults), lock-free `sleep`/`time` so FinalShell polling is not blocked.
+- SSH interactive (`components/ssh/ssh_server.c`): history (persisted `/storage/.bash_history`), Up/Down, Left/Right, Home/End, Delete, Ctrl-A/E/U/K/W/L, Ctrl-C/D, Tab completion for commands + paths (virtual dirs too). Prompt `user@esp32s3:cwd#` for admin, `$` for normal user. sshcli task stack increased to 32768 to survive deep shell/command call chains.
+- Added commands (`main/commands.c`): `cp [-r]`, `touch`, `stat`, `du [-sh]`, `find [path] [-name pat] [-type f|d]`, `tree`, `basename`, `dirname`, `realpath`, `grep`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `less/more`, `date`, `whoami`, `id`, `hostname`, `env`, `unset`, `which/type`, `nslookup/dig`, `wget/curl`, `service/systemctl`, `poweroff/shutdown`, `ifconfig`, `journalctl`, `pstree`; enhanced `rm -rf <multiple>`, `mkdir -p`, `cat -n` (stdin/pipes + virtual files), `ls -h/-R/-t/-S/-r` (virtual `/`, `/etc`, `/proc`, `/dev`), `df -h`, `echo -n/-e`, `time <cmd>`, `cd` (HOME, `cd -`, OLDPWD), and `--help` for every command.
+- Virtual layout: `/` (shell ls) shows apps/storage/etc/home/proc/dev/tmp; `/tmp`→`/storage/tmp`, `/home/<user>`→`/storage/home/<user>`, `/root`→`/storage/home/admin`; `/etc/{passwd,group,hostname,hosts,os-release,issue,motd,...}`, `/proc/{stat,meminfo,cpuinfo,loadavg,uptime,version,mounts,net/*}`, `/dev/{null,zero,urandom}`. Boot creates `/storage/tmp`, `/storage/home`, `/storage/home/admin`.
+- Recursive helpers (`find/du/tree/copy/remove`) must read child names and `closedir()` before recursing; holding nested LittleFS DIR handles caused hangs/stack overflow. `test_shell.py` covers core shell behavior.
+
+## 最新功能（Ubuntu 风格 Shell / 网页 / 硬件页 / 实时 GPIO）
+
+### Shell 与 SSH 交互
+- SSH 交互式 shell 支持历史记录（持久化 `/storage/.bash_history`）、上下/左右/Home/End/Delete、Ctrl-A/E/U/K/W/L/C/D 行编辑，Tab 补全命令与路径；提示符 `user@esp32s3:cwd#`（管理员）/`$`（普通用户）。
+- 解析器支持 `;`、`&&`、`||`、管道 `|`、重定向 `>` `>>` `<`、`$VAR`/`${VAR}` 展开、`~`、`*`/`?` glob，以及每会话环境变量（`export`/`unset`/`env`）。
+- 新增命令：`cp [-r] touch stat du [-sh] find tree basename dirname realpath grep head tail wc sort uniq cut less more date whoami id hostname which type nslookup dig wget curl service systemctl poweroff shutdown ifconfig journalctl pstree`，并增强 `rm -rf`（多目标）、`mkdir -p`、`cat -n`（stdin/管道/虚拟文件）、`ls -h/-R/-t/-S/-r`、`df -h`、`echo -n/-e`、`time <cmd>`、`cd ~`/`cd -`、`--help`。
+- 虚拟目录：shell 根目录显示 `apps storage etc home proc dev tmp`；`/tmp`→`/storage/tmp`，`/home/<user>`→`/storage/home/<user>`，`/root`→`/storage/home/admin`；内置虚拟 `/etc/*`、`/proc/*`、`/dev/*` 文件。
+- 测试脚本：`src/tools/test_shell.py`（paramiko exec 回归）。
+
+### 网页
+- 首页 `/`：重新布局为 WiFi 配网 + 设备状态双栏、4 个快捷工具卡片（应用商店/文件管理/硬件信息/SSH 终端，2×2 网格，SSH 命令自动换行）。
+- 应用商店 `/store`：改为统一应用列表 + 状态摘要 + 筛选标签（全部/已安装/可更新/未安装）；状态徽标显示已安装/未安装/可升级/自启/本地应用，不再重复显示“已安装”区块；仓库中缺失的本地应用也能展示并卸载。
+- 硬件页 `/hardware`：显示芯片/板型/Flash/PSRAM/MAC/IP/固件等硬件信息，CPU/内部 SRAM/PSRAM 占用条；引脚图按开发板实际排针顺序绘制（左侧 22 针 `3V3,3V3,RST,4,5,6,7,15,16,17,18,8,3,46,9,10,11,12,13,14,5V,GND`，右侧 22 针 `GND,TX,RX,1,2,42,41,40,39,38,37,36,35,0,45,48,47,21,20,19,GND,GND`），标注含义/占用状态；可操作引脚带低/高按钮及实时电平。
+- 硬件 API：`GET /api/hw`（硬件信息/资源/引脚/电平），`POST /api/gpio?pin=<n>&level=<0|1>`（设置输出），`POST /api/gpio?pin=<n>&mode=in`（读取）。输出操作仅允许 GPIO18/48 及通用 GPIO `1,2,8,9,10,11,12,13,14,17,21,38`；输入只读 GPIO0/39/40/47；I2C/I2S/USB/Flash/PSRAM/启动/UART 等引脚拒绝操作。通用 GPIO 未设为输出时配置为输入+内部下拉，避免浮空串扰；通过硬件输出使能位读取程序输出的实际电平。
+- 实时推送：启用 `CONFIG_HTTPD_WS_SUPPORT=y`，新增 WebSocket `/ws/gpio`；后台任务每 20ms 扫描可操作引脚，任意引脚变化立即推送 `{"type":"gpio","levels":{...}}`，页面自动重连并即时更新电平；CPU/内存等资源仍每 3 秒轮询 `/api/hw`。
+- 新增/修改 Web 组件依赖：`esp_driver_gpio spi_flash esp_hw_support heap`；`commands.h` 暴露 `system_monitor_cpu` 供硬件页 CPU 占用统计。
+
+### 已知说明
+- 页面引脚“低/高”用于输出控制；“输入/读”按钮已移除，固定输入引脚和通用 GPIO 的电平自动刷新/实时推送。
+- 物理 BOOT 键（GPIO0）运行中按下只拉低电平，页面实时显示；RST（EN）会复位芯片，页面 WebSocket 会断开并在设备重启后自动重连。
+- LittleFS 文件 mtime 仍可能显示 1970；`loadavg` 为近似值，`/proc/net/dev` 为占位数据。

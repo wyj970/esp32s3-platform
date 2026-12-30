@@ -5,6 +5,8 @@
  */
 #include "ssh_server.h"
 
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -12,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "esp_log.h"
 #include "esp_random.h"
@@ -504,6 +507,14 @@ typedef struct {
     bool pty;
     bool shell_active;
     bool exit_requested;
+    int cursor;
+    int esc_state;
+    char esc_buf[8];
+    int esc_len;
+    char hist[16][192];
+    int hist_count;
+    int hist_pos;
+    char hist_save[192];
     ssh_extra_chan_t extra[SSH_MAX_EXTRA_CHANNELS];
 
     uint8_t rx_pkt[SSH_MAX_PACKET + 64];
@@ -1711,19 +1722,193 @@ static int sftp_loop(ssh_conn_t *c, sftp_session_t *sess)
     return 0;
 }
 
+static void ssh_build_prompt(shell_ctx_t *sctx, char *prompt, size_t cap)
+{
+    const char *user = (sctx->username && sctx->username[0]) ? sctx->username : "admin";
+    const char *cwd = (sctx->cwd[0] && sctx->cwd[0] == '/') ? sctx->cwd : "/";
+    char sym = (sctx->role == SHELL_ROLE_ADMIN) ? '#' : '$';
+    snprintf(prompt, cap, "%s@esp32s3:%s%c ", user, cwd, sym);
+}
+
 static void ssh_send_prompt(ssh_conn_t *c, shell_ctx_t *sctx)
 {
     char prompt[220];
-    const char *user = (sctx->username && sctx->username[0]) ? sctx->username : "admin";
-    const char *cwd = (sctx->cwd[0] && sctx->cwd[0] == '/') ? sctx->cwd : "/";
-    snprintf(prompt, sizeof(prompt), "%s@esp32s3:%s> ", user, cwd);
+    ssh_build_prompt(sctx, prompt, sizeof(prompt));
     ssh_puts(c, prompt);
+}
+
+static void ssh_redraw_line(ssh_conn_t *c, shell_ctx_t *sctx, const char *line, int llen, int cursor)
+{
+    char prompt[220];
+    ssh_build_prompt(sctx, prompt, sizeof(prompt));
+    ssh_puts(c, "\r");
+    ssh_puts(c, prompt);
+    ssh_puts(c, line);
+    ssh_puts(c, "\x1b[K");
+    int back = llen - cursor;
+    if (back > 0) {
+        char seq[24];
+        snprintf(seq, sizeof(seq), "\x1b[%dD", back);
+        ssh_puts(c, seq);
+    }
+}
+
+static void ssh_history_add(ssh_conn_t *c, const char *line)
+{
+    if (!line[0]) return;
+    if (c->hist_count > 0 && strcmp(c->hist[c->hist_count - 1], line) == 0) return;
+    if (c->hist_count < 16) {
+        strlcpy(c->hist[c->hist_count++], line, sizeof(c->hist[0]));
+    } else {
+        memmove(c->hist[0], c->hist[1], sizeof(c->hist[0]) * 15);
+        strlcpy(c->hist[15], line, sizeof(c->hist[0]));
+    }
+    FILE *f = fopen("/storage/.bash_history", "a");
+    if (f) {
+        fprintf(f, "%s\n", line);
+        fclose(f);
+    }
+}
+
+static void ssh_history_load(ssh_conn_t *c)
+{
+    c->hist_count = 0;
+    c->hist_pos = 0;
+    FILE *f = fopen("/storage/.bash_history", "r");
+    if (!f) return;
+    char line[192];
+    while (fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
+        if (!l) continue;
+        if (c->hist_count < 16) strlcpy(c->hist[c->hist_count++], line, sizeof(c->hist[0]));
+        else {
+            memmove(c->hist[0], c->hist[1], sizeof(c->hist[0]) * 15);
+            strlcpy(c->hist[15], line, sizeof(c->hist[0]));
+        }
+    }
+    fclose(f);
+    c->hist_pos = c->hist_count;
+}
+
+static int ssh_complete_token(ssh_conn_t *c, shell_ctx_t *sctx, char *line, int *llen, int cursor)
+{
+    int start = cursor;
+    while (start > 0 && line[start - 1] != ' ' && line[start - 1] != '\t') start--;
+    bool firsttok = true;
+    for (int i = 0; i < start; i++) {
+        if (line[i] != ' ' && line[i] != '\t') firsttok = false;
+    }
+    char prefix[192];
+    int plen = cursor - start;
+    if (plen > (int)sizeof(prefix) - 1) plen = (int)sizeof(prefix) - 1;
+    memcpy(prefix, line + start, (size_t)plen);
+    prefix[plen] = 0;
+    char cand[24][256];
+    int nc = 0;
+    if (firsttok) {
+        for (int i = 0; i < shell_count() && nc < 24; i++) {
+            const shell_cmd_t *cmd = shell_get(i);
+            if (cmd && strncmp(cmd->name, prefix, (size_t)plen) == 0) {
+                snprintf(cand[nc], sizeof(cand[0]), "%s ", cmd->name);
+                nc++;
+            }
+        }
+    } else {
+        const char *slash = strrchr(prefix, '/');
+        char dirpart[192] = ".";
+        char base[128];
+        if (slash) {
+            size_t dl = (size_t)(slash - prefix);
+            if (dl >= sizeof(dirpart)) dl = sizeof(dirpart) - 1;
+            memcpy(dirpart, prefix, dl);
+            dirpart[dl] = 0;
+            if (dl == 0) strcpy(dirpart, "/");
+            strlcpy(base, slash + 1, sizeof(base));
+        } else {
+            strlcpy(base, prefix, sizeof(base));
+        }
+        size_t bl = strlen(base);
+        static const char *v_etc[] = {"passwd", "group", "hostname", "hosts", "os-release", "issue", "motd", NULL};
+        static const char *v_proc[] = {"stat", "meminfo", "cpuinfo", "loadavg", "uptime", "version", "mounts", "net", NULL};
+        static const char *v_dev[] = {"null", "zero", "urandom", NULL};
+        char resolved[SHELL_PATH_MAX];
+        shell_resolve_path(sctx, dirpart, resolved, sizeof(resolved));
+        static const char *v_root[] = {"apps", "storage", "etc", "home", "proc", "dev", "tmp", NULL};
+        const char **virt = NULL;
+        if (strcmp(resolved, "/etc") == 0) virt = v_etc;
+        else if (strcmp(resolved, "/proc") == 0) virt = v_proc;
+        else if (strcmp(resolved, "/dev") == 0) virt = v_dev;
+        else if (strcmp(resolved, "/") == 0) virt = v_root;
+        if (virt) {
+            for (int i = 0; virt[i] && nc < 24; i++) {
+                if (strncmp(virt[i], base, bl) == 0) {
+                    const char *suffix = (virt == v_root) ? "/" : "";
+                    if (slash) snprintf(cand[nc], sizeof(cand[0]), "%.100s%s%.120s%s", dirpart,
+                                        dirpart[strlen(dirpart) - 1] == '/' ? "" : "/", virt[i], suffix);
+                    else snprintf(cand[nc], sizeof(cand[0]), "%.120s%s", virt[i], suffix);
+                    nc++;
+                }
+            }
+        } else {
+            DIR *d = opendir(resolved);
+            if (d) {
+                struct dirent *e;
+                while ((e = readdir(d)) != NULL && nc < 24) {
+                    if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+                    if (e->d_name[0] == '.' && base[0] != '.') continue;
+                    if (strncmp(e->d_name, base, bl) != 0) continue;
+                    char full[512];
+                    snprintf(full, sizeof(full), "%s%s%s", resolved, strcmp(resolved, "/") == 0 ? "" : "/", e->d_name);
+                    struct stat st;
+                    bool isdir = (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
+                    if (slash) snprintf(cand[nc], sizeof(cand[0]), "%.100s%s%.120s%s", dirpart,
+                                        dirpart[strlen(dirpart) - 1] == '/' ? "" : "/", e->d_name, isdir ? "/" : " ");
+                    else snprintf(cand[nc], sizeof(cand[0]), "%.120s%s", e->d_name, isdir ? "/" : " ");
+                    nc++;
+                }
+                closedir(d);
+            }
+        }
+    }
+    if (nc == 0) return 0;
+    if (nc == 1) {
+        int add = (int)strlen(cand[0]);
+        if (*llen - plen + add >= 255) return 0;
+        memmove(line + start + add, line + cursor, (size_t)(*llen - cursor));
+        memcpy(line + start, cand[0], (size_t)add);
+        *llen = *llen - plen + add;
+        line[*llen] = 0;
+        return start + add;
+    }
+    /* print candidate list */
+    ssh_puts(c, "\r\n");
+    int col = 0;
+    for (int i = 0; i < nc; i++) {
+        int l = (int)strlen(cand[i]);
+        if (col + l > 70) {
+            ssh_puts(c, "\r\n");
+            col = 0;
+        }
+        ssh_puts(c, cand[i]);
+        if (col + l + 1 < 70) ssh_puts(c, "  ");
+        col += l + 2;
+    }
+    ssh_puts(c, "\r\n");
+    return -1; /* redraw without changing line */
 }
 
 static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
 {
-    static char line[256];
+    char line[256];
+    memset(line, 0, sizeof(line));
     size_t llen = 0;
+    c->cursor = 0;
+    c->esc_state = 0;
+    c->esc_len = 0;
+    c->pty ? (void)0 : (void)0;
+    sctx->is_tty = true;
+    ssh_history_load(c);
     c->shell_active = true;
     ssh_puts(c, "\r\nESP32-S3 Platform Shell (esp32s3-platform v0.1.0)\r\nType 'help' for commands.\r\n\r\n");
     ssh_send_prompt(c, sctx);
@@ -1805,10 +1990,71 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
             for (size_t i = 0; i < dlen && !c->exit_requested; i++) {
                 uint8_t ch = data[i];
                 if (c->pty) {
+                    if (c->esc_state == 1) {
+                        if (ch == '[' || ch == 'O') {
+                            c->esc_state = 2;
+                            c->esc_len = 0;
+                        } else {
+                            c->esc_state = 0;
+                        }
+                        continue;
+                    }
+                    if (c->esc_state == 2) {
+                        if (c->esc_len < (int)sizeof(c->esc_buf) - 1) c->esc_buf[c->esc_len++] = (char)ch;
+                        if (ch >= 0x40 && ch <= 0x7e) {
+                            c->esc_buf[c->esc_len] = 0;
+                            c->esc_state = 0;
+                            if (ch == 'A') {
+                                if (c->hist_pos > 0) {
+                                    if (c->hist_pos == c->hist_count) strlcpy(c->hist_save, line, sizeof(c->hist_save));
+                                    c->hist_pos--;
+                                    strlcpy(line, c->hist[c->hist_pos], sizeof(line));
+                                    llen = strlen(line);
+                                    c->cursor = (int)llen;
+                                    ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                                }
+                            } else if (ch == 'B') {
+                                if (c->hist_pos < c->hist_count) {
+                                    c->hist_pos++;
+                                    if (c->hist_pos == c->hist_count) strlcpy(line, c->hist_save, sizeof(line));
+                                    else strlcpy(line, c->hist[c->hist_pos], sizeof(line));
+                                    llen = strlen(line);
+                                    c->cursor = (int)llen;
+                                    ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                                }
+                            } else if (ch == 'C') {
+                                if (c->cursor < (int)llen) c->cursor++;
+                                ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                            } else if (ch == 'D') {
+                                if (c->cursor > 0) c->cursor--;
+                                ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                            } else if (ch == 'H') {
+                                c->cursor = 0;
+                                ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                            } else if (ch == 'F') {
+                                c->cursor = (int)llen;
+                                ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                            } else if (ch == '~' && c->esc_len >= 2 && c->esc_buf[0] == '3') {
+                                if (c->cursor < (int)llen) {
+                                    memmove(line + c->cursor, line + c->cursor + 1, llen - (size_t)c->cursor);
+                                    llen--;
+                                    ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (ch == 0x1b) {
+                        c->esc_state = 1;
+                        continue;
+                    }
                     if (ch == '\r' || ch == '\n') {
                         ssh_puts(c, "\r\n");
                         line[llen] = 0;
+                        ssh_history_add(c, line);
                         llen = 0;
+                        c->cursor = 0;
+                        c->hist_pos = c->hist_count;
                         if (strcmp(line, "exit") == 0 || strcmp(line, "logout") == 0) {
                             c->exit_requested = true;
                             break;
@@ -1819,23 +2065,68 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
                         }
                         ssh_send_prompt(c, sctx);
                     } else if (ch == 0x7f || ch == 0x08) {
-                        if (llen > 0) {
+                        if (c->cursor > 0) {
+                            memmove(line + c->cursor - 1, line + c->cursor, llen - (size_t)c->cursor);
                             llen--;
-                            ssh_puts(c, "\b \b");
+                            c->cursor--;
+                            ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
                         }
                     } else if (ch == 0x03) {
                         llen = 0;
+                        c->cursor = 0;
+                        c->hist_pos = c->hist_count;
                         ssh_puts(c, "^C\r\n");
                         ssh_send_prompt(c, sctx);
                     } else if (ch == 0x04) {
                         if (llen == 0) {
                             c->exit_requested = true;
                         }
+                    } else if (ch == 0x01) {
+                        c->cursor = 0;
+                        ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                    } else if (ch == 0x05) {
+                        c->cursor = (int)llen;
+                        ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                    } else if (ch == 0x0b) {
+                        llen = (size_t)c->cursor;
+                        ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                    } else if (ch == 0x15) {
+                        memmove(line, line + c->cursor, llen - (size_t)c->cursor);
+                        llen -= (size_t)c->cursor;
+                        c->cursor = 0;
+                        ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                    } else if (ch == 0x17) {
+                        int p = c->cursor;
+                        while (p > 0 && line[p - 1] == ' ') p--;
+                        while (p > 0 && line[p - 1] != ' ') p--;
+                        memmove(line + p, line + c->cursor, llen - (size_t)c->cursor);
+                        llen -= (size_t)(c->cursor - p);
+                        c->cursor = p;
+                        ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                    } else if (ch == 0x0c) {
+                        ssh_puts(c, "\x1b[2J\x1b[H");
+                        ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                    } else if (ch == 0x09) {
+                        int len_i = (int)llen;
+                        int newcur = ssh_complete_token(c, sctx, line, &len_i, c->cursor);
+                        llen = (size_t)len_i;
+                        if (newcur >= 0) c->cursor = newcur;
+                        ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
                     } else if (ch >= 0x20 && ch < 0x7f) {
                         if (llen < sizeof(line) - 1) {
-                            line[llen++] = (char)ch;
-                            char tmp[2] = {(char)ch, 0};
-                            ssh_puts(c, tmp);
+                            if (c->cursor == (int)llen) {
+                                line[llen++] = (char)ch;
+                                c->cursor++;
+                                char tmp[2] = {(char)ch, 0};
+                                ssh_puts(c, tmp);
+                            } else {
+                                memmove(line + c->cursor + 1, line + c->cursor, llen - (size_t)c->cursor);
+                                line[c->cursor] = (char)ch;
+                                llen++;
+                                c->cursor++;
+                                ssh_redraw_line(c, sctx, line, (int)llen, c->cursor);
+                            }
+                            line[llen] = 0;
                         }
                     }
                 } else {
@@ -2606,7 +2897,7 @@ static void ssh_task(void *arg)
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sndto, sizeof(sndto));
         ESP_LOGI(TAG, "connection from %s", inet_ntoa(addr.sin_addr));
         TaskHandle_t th = NULL;
-        if (xTaskCreate(ssh_client_task, "sshcli", 20480, (void *)(intptr_t)cfd, 5, &th) != pdPASS) {
+        if (xTaskCreate(ssh_client_task, "sshcli", 32768, (void *)(intptr_t)cfd, 5, &th) != pdPASS) {
             ESP_LOGE(TAG, "cannot create ssh client task");
             portENTER_CRITICAL(&s_clients_mux);
             s_clients[slot].used = false;

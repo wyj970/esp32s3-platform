@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "appstore.h"
@@ -93,6 +95,12 @@ void app_main(void)
 
     mount_fs("/storage", "storage");
     mount_fs("/apps", "apps");
+    mkdir("/storage/tmp", 0755);
+    mkdir("/storage/home", 0755);
+    mkdir("/storage/home/admin", 0755);
+    mkdir("/storage/tmp", 0755);
+    mkdir("/storage/home", 0755);
+    mkdir("/storage/home/admin", 0755);
 
     netcfg_init();
     web_init();

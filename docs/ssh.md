@@ -336,3 +336,13 @@ esp32s3> reboot
 # 8) 退出
 esp32s3> exit
 ```
+
+---
+
+## 交互式 Shell 增强（行编辑 / 补全 / 管道 / 重定向）
+
+- 行编辑：上下键历史（持久化 `/storage/.bash_history`）、左右键/Home/End/Delete、Ctrl-A/E/U/K/W/L/C/D、Ctrl-C 取消当前行；Tab 补全命令名与文件/目录路径（含虚拟 `/etc` `/proc` `/dev` 与根目录）。
+- 提示符：`user@esp32s3:cwd#`（管理员）或 `$`（普通用户）。
+- 语法：`;`、`&&`、`||`、管道 `|`、重定向 `>` `>>` `<`、`$VAR`/`${VAR}`、`~`、`*`/`?` glob；支持每会话环境变量 `export`/`unset`/`env`。
+- 新增常用命令：`cp/touch/stat/du/find/tree/basename/dirname/realpath/grep/head/tail/wc/sort/uniq/cut/less/more/date/whoami/id/hostname/which/type/nslookup/dig/wget/curl/service/systemctl/poweroff/shutdown/ifconfig/journalctl/pstree`，以及 `rm -rf` 多目标、`mkdir -p`、`cat -n`、`time <cmd>`。
+- FinalShell 兼容格式保持不变：exec 输出纯 LF，交互 shell 使用 CRLF；GNU `ls --full-time`、`free`、`top`、`ps -HewO lstart ex` 等输出继续保留。
