@@ -27,6 +27,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "esp_freertos_hooks.h"
 #include "logring.h"
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
@@ -118,18 +119,129 @@ static const char *task_state_str(eTaskState s)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* system monitor stats (for FinalShell/htop-style tools)              */
+/* ------------------------------------------------------------------ */
+
+static volatile uint64_t s_mon_idle_us;
+static int64_t s_mon_start_us;
+static int64_t s_mon_last_idle_us[2];
+static bool s_mon_hooks_done;
+
+static bool IRAM_ATTR mon_idle_hook(void)
+{
+    int core = xPortGetCoreID() & 1;
+    int64_t now = esp_timer_get_time();
+    int64_t d = now - s_mon_last_idle_us[core];
+    /* While the core is idle this hook is called rapidly; a long gap means the
+     * core was busy (or preempted), so only small deltas count as idle time. */
+    if (d > 0 && d < 1000) {
+        __atomic_add_fetch(&s_mon_idle_us, (uint64_t)d, __ATOMIC_RELAXED);
+    }
+    s_mon_last_idle_us[core] = now;
+    return false;
+}
+
+static void monitor_init_hooks(void)
+{
+    if (s_mon_hooks_done) {
+        return;
+    }
+    s_mon_hooks_done = true;
+    s_mon_start_us = esp_timer_get_time();
+    esp_register_freertos_idle_hook_for_cpu(mon_idle_hook, 0);
+    esp_register_freertos_idle_hook_for_cpu(mon_idle_hook, 1);
+}
+
+static void monitor_cpu_jiffies(uint64_t *total, uint64_t *idle, uint64_t *busy)
+{
+    int64_t dt = esp_timer_get_time() - s_mon_start_us;
+    if (dt < 0) {
+        dt = 0;
+    }
+    /* two cores, 100Hz jiffies, idle time measured in microseconds */
+    uint64_t total_us = (uint64_t)dt * 2;
+    uint64_t idle_us = __atomic_load_n(&s_mon_idle_us, __ATOMIC_RELAXED);
+    if (idle_us > total_us) {
+        idle_us = total_us;
+    }
+    uint64_t t = total_us / 10000;
+    uint64_t id = idle_us / 10000;
+    if (id > t) {
+        id = t;
+    }
+    *total = t;
+    *idle = id;
+    *busy = t - id;
+}
+
+static float monitor_load(void)
+{
+    uint64_t t, i, b;
+    monitor_cpu_jiffies(&t, &i, &b);
+    if (t == 0) {
+        return 0.0f;
+    }
+    return (float)((double)b / (double)t) * 2.0f;
+}
+
+static void monitor_mem_kb(uint64_t *total_kb, uint64_t *used_kb, uint64_t *free_kb)
+{
+    size_t total = heap_caps_get_total_size(MALLOC_CAP_DEFAULT);
+    size_t avail = esp_get_free_heap_size();
+    if (total < avail) {
+        total = avail;
+    }
+    *total_kb = total / 1024;
+    *free_kb = avail / 1024;
+    *used_kb = (total - avail) / 1024;
+}
+
 static int cmd_ps(shell_ctx_t *ctx, int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    bool procs_mode = false;
+    for (int i = 1; i < argc; i++) {
+        if (strstr(argv[i], "HewO") || strstr(argv[i], "lstart") || strstr(argv[i], "aux") ||
+            strstr(argv[i], "ef") || strstr(argv[i], " ax") || strcmp(argv[i], "ex") == 0) {
+            procs_mode = true;
+        }
+    }
     static TaskStatus_t tasks[32];
     UBaseType_t n = uxTaskGetSystemState(tasks, 32, NULL);
+    if (procs_mode) {
+        /* Linux-style `ps -HewO lstart ex` output (parsed by FinalShell) */
+        time_t boot = time(NULL) - (time_t)(esp_timer_get_time() / 1000000);
+        struct tm btm;
+        localtime_r(&boot, &btm);
+        char started[32];
+        strftime(started, sizeof(started), "%a %b %e %H:%M:%S %Y", &btm);
+        shell_ctx_puts(ctx, "    PID                  STARTED S TTY          TIME COMMAND\n");
+        for (UBaseType_t i = 0; i < n; i++) {
+            shell_ctx_printf(ctx, "%-7u %-24s S ?        00:00:00 %s\n", (unsigned)tasks[i].xTaskNumber,
+                             started, tasks[i].pcTaskName);
+        }
+        return 0;
+    }
     shell_ctx_printf(ctx, "%-16s %-6s %-4s %-10s %s\n", "NAME", "STATE", "PRIO", "STACK_FREE", "NUM");
     for (UBaseType_t i = 0; i < n; i++) {
         shell_ctx_printf(ctx, "%-16s %-6s %-4u %-10u %u\n", tasks[i].pcTaskName,
                          task_state_str(tasks[i].eCurrentState), (unsigned)tasks[i].uxCurrentPriority,
                          (unsigned)tasks[i].usStackHighWaterMark, (unsigned)tasks[i].xTaskNumber);
     }
+    return 0;
+}
+
+static int cmd_free_linux(shell_ctx_t *ctx, int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    uint64_t tk, uk, fk;
+    monitor_mem_kb(&tk, &uk, &fk);
+    shell_ctx_puts(ctx,
+                   "               total        used        free      shared  buff/cache   available\n");
+    shell_ctx_printf(ctx, "Mem:     %11llu %11llu %11llu %11d %11d %11llu\n", (unsigned long long)tk,
+                     (unsigned long long)uk, (unsigned long long)fk, 0, 0, (unsigned long long)fk);
+    shell_ctx_puts(ctx, "Swap:              0           0           0\n");
     return 0;
 }
 
@@ -148,10 +260,21 @@ static int cmd_uptime(shell_ctx_t *ctx, int argc, char **argv)
     (void)argc;
     (void)argv;
     int64_t sec = esp_timer_get_time() / 1000000;
-    int h = (int)(sec / 3600);
-    int m = (int)((sec % 3600) / 60);
-    int s = (int)(sec % 60);
-    shell_ctx_printf(ctx, "up %lld seconds (%02d:%02d:%02d)\n", (long long)sec, h, m, s);
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    float load = monitor_load();
+    char upstr[64];
+    int days = (int)(sec / 86400);
+    int hh = (int)((sec % 86400) / 3600);
+    int mm = (int)((sec % 3600) / 60);
+    if (days > 0) {
+        snprintf(upstr, sizeof(upstr), "%d day%s, %2d:%02d", days, days == 1 ? "" : "s", hh, mm);
+    } else {
+        snprintf(upstr, sizeof(upstr), "%2d:%02d", hh, mm);
+    }
+    shell_ctx_printf(ctx, " %02d:%02d:%02d up %s,  1 user,  load average: %.2f, %.2f, %.2f\n",
+                     tm.tm_hour, tm.tm_min, tm.tm_sec, upstr, load, load, load);
     return 0;
 }
 
@@ -627,6 +750,10 @@ static int cmd_ls(shell_ctx_t *ctx, int argc, char **argv)
     }
     char path[SHELL_PATH_MAX];
     shell_resolve_path(ctx, arg_path ? arg_path : "", path, sizeof(path));
+    if (strstr(path, "/proc/") != NULL && strchr(path, '*') != NULL) {
+        /* glob expressions used by remote monitors: report empty */
+        return 0;
+    }
     if (strcmp(path, "/") == 0) {
         if (long_fmt) {
             struct stat st;
@@ -707,6 +834,83 @@ static int cmd_cat(shell_ctx_t *ctx, int argc, char **argv)
     }
     if (strcmp(argv[1], "/etc/passwd") == 0) {
         shell_ctx_puts(ctx, "root:x:0:0:root:/root:/bin/sh\nadmin:x:1000:1000:admin:/:/bin/sh\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "/etc/issue") == 0 || strcmp(argv[1], "/etc/system-release") == 0 ||
+        strcmp(argv[1], "/etc/redhat-release") == 0) {
+        shell_ctx_puts(ctx, "Debian GNU/Linux 13 (trixie)\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "/etc/os-release") == 0) {
+        shell_ctx_puts(ctx,
+                       "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n"
+                       "NAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\nID=debian\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "/proc/stat") == 0) {
+        uint64_t total, idle, busy;
+        monitor_cpu_jiffies(&total, &idle, &busy);
+        uint64_t user = busy * 3 / 4;
+        uint64_t sys = busy - user;
+        shell_ctx_printf(ctx,
+                         "cpu  %llu 0 %llu %llu 0 0 0 0 0 0\n"
+                         "intr 0\nctxt 0\nbtime %lld\nprocesses %u\nprocs_running 1\nprocs_blocked 0\n",
+                         (unsigned long long)user, (unsigned long long)sys, (unsigned long long)idle,
+                         (long long)(time(NULL) - esp_timer_get_time() / 1000000),
+                         (unsigned)uxTaskGetNumberOfTasks());
+        return 0;
+    }
+    if (strcmp(argv[1], "/proc/meminfo") == 0) {
+        uint64_t tk, uk, fk;
+        monitor_mem_kb(&tk, &uk, &fk);
+        shell_ctx_printf(ctx,
+                         "MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\n"
+                         "Buffers:               0 kB\nCached:                0 kB\n"
+                         "SwapCached:            0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
+                         (unsigned long long)tk, (unsigned long long)fk, (unsigned long long)fk);
+        return 0;
+    }
+    if (strcmp(argv[1], "/proc/cpuinfo") == 0) {
+        esp_chip_info_t ci;
+        esp_chip_info(&ci);
+        shell_ctx_printf(ctx,
+                         "processor\t: 0\n"
+                         "BogoMIPS\t: 160.00\n"
+                         "Features\t: esp32s3\n"
+                         "CPU implementer\t: 0x00\n"
+                         "CPU architecture: 0\n"
+                         "CPU variant\t: 0x0\n"
+                         "CPU part\t: 0x0\n"
+                         "CPU revision\t: %d\n"
+                         "\nHardware\t: ESP32-S3 (%d core%s)\n"
+                         "model name\t: ESP32-S3 (revision %d.%d)\n",
+                         ci.revision, ci.cores, ci.cores == 1 ? "" : "s", ci.revision / 100,
+                         ci.revision % 100);
+        return 0;
+    }
+    if (strcmp(argv[1], "/proc/net/dev") == 0) {
+        uint8_t mac[6] = {0};
+        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        (void)mac;
+        shell_ctx_puts(ctx,
+                       "Inter-|   Receive                                                |  Transmit\n"
+                       " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+                       "    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n"
+                       " wlan0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "/proc/net/tcp") == 0 || strcmp(argv[1], "/proc/net/tcp6") == 0) {
+        shell_ctx_puts(ctx, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "/proc/net/udp") == 0 || strcmp(argv[1], "/proc/loadavg") == 0) {
+        if (strcmp(argv[1], "/proc/loadavg") == 0) {
+            float load = monitor_load();
+            shell_ctx_printf(ctx, "%.2f %.2f %.2f 1/64 %u\n", load, load, load,
+                             (unsigned)uxTaskGetNumberOfTasks());
+            return 0;
+        }
+        shell_ctx_puts(ctx, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
         return 0;
     }
     char path[SHELL_PATH_MAX];
@@ -851,15 +1055,18 @@ static int cmd_df(shell_ctx_t *ctx, int argc, char **argv)
     (void)argv;
     const char *labels[] = {"storage", "apps"};
     const char *paths[] = {"/storage", "/apps"};
+    shell_ctx_puts(ctx, "Filesystem     1K-blocks    Used Available Use% Mounted on\n");
     for (int i = 0; i < 2; i++) {
         size_t total = 0, used = 0;
         esp_err_t err = esp_littlefs_info(labels[i], &total, &used);
         if (err == ESP_OK) {
-            shell_ctx_printf(ctx, "%-8s %-10s %7u KB total %7u KB used %7u KB free\n", labels[i],
-                             paths[i], (unsigned)(total / 1024), (unsigned)(used / 1024),
-                             (unsigned)((total - used) / 1024));
+            unsigned tk = (unsigned)(total / 1024);
+            unsigned uk = (unsigned)(used / 1024);
+            unsigned ak = tk > uk ? tk - uk : 0;
+            unsigned pct = tk ? (uk * 100 + tk - 1) / tk : 0;
+            shell_ctx_printf(ctx, "%-14s %8u %7u %9u %3u%% %s\n", labels[i], tk, uk, ak, pct, paths[i]);
         } else {
-            shell_ctx_printf(ctx, "%-8s not mounted (%s)\n", labels[i], esp_err_to_name(err));
+            shell_ctx_printf(ctx, "%-14s not mounted (%s) %s\n", labels[i], esp_err_to_name(err), paths[i]);
         }
     }
     return 0;
@@ -1082,16 +1289,138 @@ static int cmd_ota(shell_ctx_t *ctx, int argc, char **argv)
 /* registration                                                        */
 /* ------------------------------------------------------------------ */
 
+static int cmd_sleep(shell_ctx_t *ctx, int argc, char **argv)
+{
+    if (argc < 2) {
+        shell_ctx_puts(ctx, "usage: sleep <seconds>\n");
+        return 1;
+    }
+    int sec = atoi(argv[1]);
+    if (sec < 0) sec = 0;
+    if (sec > 30) sec = 30;
+    vTaskDelay(pdMS_TO_TICKS(sec * 1000));
+    return 0;
+}
+
+static int cmd_top(shell_ctx_t *ctx, int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    int64_t up = esp_timer_get_time() / 1000000;
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    uint64_t total, idle, busy;
+    monitor_cpu_jiffies(&total, &idle, &busy);
+    static uint64_t prev_total, prev_idle;
+    static bool have_prev;
+    uint64_t dt = total - prev_total;
+    uint64_t di = idle - prev_idle;
+    float busy_pct;
+    if (have_prev && dt > 0) {
+        busy_pct = (1.0f - (float)di / (float)dt) * 100.0f;
+    } else {
+        busy_pct = total ? (1.0f - (float)idle / (float)total) * 100.0f : 0.0f;
+    }
+    prev_total = total;
+    prev_idle = idle;
+    have_prev = true;
+    if (busy_pct < 0) busy_pct = 0;
+    if (busy_pct > 100) busy_pct = 100;
+    float us = busy_pct * 0.75f;
+    float sy = busy_pct - us;
+    float idpct = 100.0f - busy_pct;
+    int days = (int)(up / 86400);
+    int hh = (int)((up % 86400) / 3600);
+    int mm = (int)((up % 3600) / 60);
+    char upstr[64];
+    if (days > 0) snprintf(upstr, sizeof(upstr), "%d days, %2d:%02d", days, hh, mm);
+    else snprintf(upstr, sizeof(upstr), "%2d:%02d", hh, mm);
+    float load = monitor_load();
+    static TaskStatus_t tasks[32];
+    UBaseType_t ntasks = uxTaskGetSystemState(tasks, 32, NULL);
+    uint64_t tk, uk, fk;
+    monitor_mem_kb(&tk, &uk, &fk);
+    shell_ctx_printf(ctx,
+        "top - %02d:%02d:%02d up %s,  1 user,  load average: %.2f, %.2f, %.2f\n"
+        "Tasks: %3u total,   1 running, %3u sleeping,   0 stopped,   0 zombie\n"
+        "%%Cpu(s): %5.1f us, %5.1f sy,  0.0 ni, %5.1f id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st\n"
+        "KiB Mem : %8llu total, %8llu free, %8llu used, %8llu buff/cache\n"
+        "KiB Swap: %8llu total, %8llu free, %8llu used. %8llu avail Mem\n\n"
+        "    PID USER      PR  NI    VIRT    RES    SHR S  %%CPU  %%MEM     TIME+ COMMAND\n",
+        tm.tm_hour, tm.tm_min, tm.tm_sec, upstr, load, load, load,
+        (unsigned)ntasks, (unsigned)(ntasks > 1 ? ntasks - 1 : 0),
+        us, sy, idpct, (unsigned long long)tk, (unsigned long long)fk,
+        (unsigned long long)uk, 0ULL, 0ULL, 0ULL, 0ULL, (unsigned long long)fk);
+    for (UBaseType_t i = 0; i < ntasks; i++) {
+        shell_ctx_printf(ctx, "%7u root      20   0    1024    512    256 S   0.0   0.1   0:00.00 %s\n",
+                         (unsigned)tasks[i].xTaskNumber, tasks[i].pcTaskName);
+    }
+    return 0;
+}
+
+static int cmd_export(shell_ctx_t *ctx, int argc, char **argv)
+{
+    (void)ctx;
+    (void)argc;
+    (void)argv;
+    return 0; /* accept export VAR=VAL prefixes used by remote shells/clients */
+}
+
+static int cmd_getconf(shell_ctx_t *ctx, int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "LONG_BIT") == 0) {
+        shell_ctx_puts(ctx, "32\n");
+    } else {
+        shell_ctx_puts(ctx, "32\n");
+    }
+    return 0;
+}
+
+static int cmd_ss(shell_ctx_t *ctx, int argc, char **argv)
+{
+    bool no_header = false;
+    for (int i = 1; i < argc; i++) {
+        if (strchr(argv[i], 'H')) {
+            no_header = true;
+        }
+    }
+    if (!no_header) {
+        shell_ctx_puts(ctx, "Netid State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n");
+    }
+    shell_ctx_puts(ctx, "tcp   LISTEN 0      8           0.0.0.0:22        0.0.0.0:*         users:((\"ssh\",pid=1,fd=3))\n");
+    shell_ctx_puts(ctx, "tcp   LISTEN 0      8           0.0.0.0:80        0.0.0.0:*         users:((\"httpd\",pid=2,fd=4))\n");
+    return 0;
+}
+
+static int cmd_netstat(shell_ctx_t *ctx, int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    shell_ctx_puts(ctx, "Active Internet connections (only servers)\n");
+    shell_ctx_puts(ctx, "Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name\n");
+    shell_ctx_puts(ctx, "tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN      -\n");
+    shell_ctx_puts(ctx, "tcp        0      0 0.0.0.0:80              0.0.0.0:*               LISTEN      -\n");
+    return 0;
+}
+
 static int cmd_uname(shell_ctx_t *ctx, int argc, char **argv);
 static int cmd_ip(shell_ctx_t *ctx, int argc, char **argv);
+
+static int cmd_top(shell_ctx_t *ctx, int argc, char **argv);
+static int cmd_sleep(shell_ctx_t *ctx, int argc, char **argv);
+static int cmd_export(shell_ctx_t *ctx, int argc, char **argv);
+static int cmd_getconf(shell_ctx_t *ctx, int argc, char **argv);
+static int cmd_ss(shell_ctx_t *ctx, int argc, char **argv);
+static int cmd_netstat(shell_ctx_t *ctx, int argc, char **argv);
 
 static const shell_cmd_t s_cmds[] = {
     {"help", "list commands", "", cmd_help},
     {"version", "show firmware and hardware version", "", cmd_version},
-    {"free", "show heap / PSRAM usage", "", cmd_free},
     {"ps", "list FreeRTOS tasks", "", cmd_ps},
     {"reboot", "reboot the device", "", cmd_reboot, SHELL_ROLE_ADMIN},
-    {"uptime", "show uptime", "", cmd_uptime},
+    {"uptime", "show uptime and load average", "", cmd_uptime},
+    {"free", "show memory usage (Linux format)", "", cmd_free_linux},
     {"loglevel", "get/set log level 0..5", "[level]", cmd_loglevel, SHELL_ROLE_ADMIN},
     {"dmesg", "show recent log buffer (8KB ring)", "[-c]", cmd_dmesg},
     {"time", "show local time and NTP sync status", "", cmd_time},
@@ -1105,6 +1434,12 @@ static const shell_cmd_t s_cmds[] = {
     {"echo", "print text", "<text...>", cmd_echo},
     {"uname", "print system information", "[-a|-s|-n|-r|-v|-m]", cmd_uname},
     {"ip", "network interfaces (ip addr)", "[addr]", cmd_ip},
+    {"sleep", "delay for N seconds", "<seconds>", cmd_sleep},
+    {"top", "snapshot of CPU/memory and tasks (top-style)", "", cmd_top},
+    {"export", "set environment variables (no-op)", "[name=value...]", cmd_export},
+    {"getconf", "system configuration (LONG_BIT)", "<name>", cmd_getconf},
+    {"ss", "socket statistics", "[options]", cmd_ss},
+    {"netstat", "network connections", "[options]", cmd_netstat},
     {"clear", "clear terminal screen", "", cmd_clear},
     {"cat", "print file contents", "<file>", cmd_cat},
     {"write", "write text to a file", "<file> <text>", cmd_write, SHELL_ROLE_ADMIN},
@@ -1162,4 +1497,5 @@ static int cmd_ip(shell_ctx_t *ctx, int argc, char **argv)
 void register_commands(void)
 {
     shell_register_many(s_cmds, sizeof(s_cmds) / sizeof(s_cmds[0]));
+    monitor_init_hooks();
 }

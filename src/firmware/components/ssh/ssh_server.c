@@ -475,6 +475,11 @@ typedef struct {
     uint32_t remote_window;
     uint32_t remote_maxpacket;
     void *sftp; /* sftp_session_t* when subsystem "sftp" was requested on this channel */
+    bool shell; /* interactive shell requested on this extra channel */
+    bool pty;
+    char cwd[SHELL_PATH_MAX];
+    char line[256];
+    size_t llen;
 } ssh_extra_chan_t;
 
 typedef struct {
@@ -1496,6 +1501,136 @@ static void sftp_extra_send(void *user, const uint8_t *data, size_t len)
                      data, len);
 }
 
+static void extra_channel_puts(ssh_conn_t *c, ssh_extra_chan_t *ec, const char *s)
+{
+    ssh_channel_send(c, ec->remote_channel, &ec->remote_window, ec->remote_maxpacket,
+                     (const uint8_t *)s, strlen(s));
+}
+
+static void extra_shell_write_raw(shell_ctx_t *ctx, const char *data, size_t len)
+{
+    ssh_extra_ctx_t *o = (ssh_extra_ctx_t *)ctx->user;
+    if (o && o->c) {
+        ssh_channel_send(o->c, o->remote_channel, &o->window, o->maxpacket, (const uint8_t *)data, len);
+    }
+}
+
+static void extra_shell_write(shell_ctx_t *ctx, const char *data, size_t len)
+{
+    ssh_convert_crlf(ctx, data, len, extra_shell_write_raw);
+}
+
+static void extra_shell_prompt(ssh_conn_t *c, ssh_extra_chan_t *ec)
+{
+    char prompt[220];
+    const char *user = c->username[0] ? c->username : "admin";
+    const char *cwd = (ec->cwd[0] == '/') ? ec->cwd : "/";
+    snprintf(prompt, sizeof(prompt), "%s@esp32s3:%s> ", user, cwd);
+    extra_channel_puts(c, ec, prompt);
+}
+
+static void extra_shell_close(ssh_conn_t *c, ssh_extra_chan_t *ec, uint32_t code)
+{
+    send_exit_status_to(c, ec->remote_channel, code);
+    send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_EOF);
+    send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_CLOSE);
+    if (ec->sftp) {
+        sftp_session_destroy((sftp_session_t *)ec->sftp);
+        ec->sftp = NULL;
+    }
+    ec->shell = false;
+    ec->used = false;
+}
+
+static void extra_shell_start(ssh_conn_t *c, ssh_extra_chan_t *ec)
+{
+    ec->shell = true;
+    ec->llen = 0;
+    strlcpy(ec->cwd, "/", sizeof(ec->cwd));
+    extra_channel_puts(c, ec, "\r\nESP32-S3 Platform Shell (esp32s3-platform v0.1.0)\r\nType 'help' for commands.\r\n\r\n");
+    extra_shell_prompt(c, ec);
+}
+
+static void extra_shell_input(ssh_conn_t *c, ssh_extra_chan_t *ec, const uint8_t *data, size_t dlen)
+{
+    
+    ssh_extra_ctx_t out = {
+        .c = c,
+        .remote_channel = ec->remote_channel,
+        .window = ec->remote_window,
+        .maxpacket = ec->remote_maxpacket,
+    };
+    shell_ctx_t sctx = {
+        .write = extra_shell_write,
+        .user = &out,
+        .is_ssh = true,
+        .username = c->username,
+        .role = c->role,
+    };
+    strlcpy(sctx.cwd, ec->cwd, sizeof(sctx.cwd));
+    for (size_t i = 0; i < dlen && ec->used; i++) {
+        uint8_t ch = data[i];
+        if (ec->pty) {
+            if (ch == '\r' || ch == '\n') {
+                extra_channel_puts(c, ec, "\r\n");
+                ec->line[ec->llen] = 0;
+                ec->llen = 0;
+                if (strcmp(ec->line, "exit") == 0 || strcmp(ec->line, "logout") == 0) {
+                    extra_shell_close(c, ec, 0);
+                    break;
+                }
+                ESP_LOGI(TAG, "extra shell cmd ch=%u: %.160s", (unsigned)ec->local_channel, ec->line);
+                int rc = shell_exec_line(&sctx, ec->line);
+                (void)rc;
+                out.window = ec->remote_window;
+                strlcpy(ec->cwd, sctx.cwd, sizeof(ec->cwd));
+                if (s_stop) {
+                    extra_shell_close(c, ec, 0);
+                    break;
+                }
+                extra_shell_prompt(c, ec);
+            } else if (ch == 0x7f || ch == 0x08) {
+                if (ec->llen > 0) {
+                    ec->llen--;
+                    extra_channel_puts(c, ec, "\b \b");
+                }
+            } else if (ch == 0x03) {
+                ec->llen = 0;
+                extra_channel_puts(c, ec, "^C\r\n");
+                extra_shell_prompt(c, ec);
+            } else if (ch >= 0x20 && ch < 0x7f) {
+                if (ec->llen < sizeof(ec->line) - 1) {
+                    ec->line[ec->llen++] = (char)ch;
+                    char tmp[2] = {(char)ch, 0};
+                    extra_channel_puts(c, ec, tmp);
+                }
+            }
+        } else {
+            if (ch == '\r' || ch == '\n') {
+                ec->line[ec->llen] = 0;
+                if (ec->llen > 0) {
+                    ec->llen = 0;
+                    if (strcmp(ec->line, "exit") == 0 || strcmp(ec->line, "logout") == 0) {
+                        extra_shell_close(c, ec, 0);
+                        break;
+                    }
+                    shell_exec_line(&sctx, ec->line);
+                    out.window = ec->remote_window;
+                    strlcpy(ec->cwd, sctx.cwd, sizeof(ec->cwd));
+                }
+            } else if (ch == 0x03) {
+                ec->llen = 0;
+            } else if (ch == 0x04 && ec->llen == 0) {
+                extra_shell_close(c, ec, 0);
+                break;
+            } else if (ch >= 0x20 && ec->llen < sizeof(ec->line) - 1) {
+                ec->line[ec->llen++] = (char)ch;
+            }
+        }
+    }
+    ec->remote_window = out.window;
+}
+
 static int sftp_loop(ssh_conn_t *c, sftp_session_t *sess)
 {
     sftp_main_out_t out = {.c = c};
@@ -1659,6 +1794,11 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
                 if (dst && dst->sftp) {
                     sftp_extra_out_t out = {.c = c, .ec = dst};
                     sftp_session_input((sftp_session_t *)dst->sftp, data, dlen, sftp_extra_send, &out);
+                } else if (dst && dst->shell) {
+                    extra_shell_input(c, dst, data, dlen);
+                } else {
+                    ESP_LOGI(TAG, "shell extra data ch=%u len=%u: %.60s", (unsigned)recip,
+                             (unsigned)dlen, (const char *)data);
                 }
                 continue;
             }
@@ -1809,6 +1949,7 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
             if (!rb.err && recip != 0) {
                 for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
                     if (c->extra[i].used && c->extra[i].local_channel == recip) {
+                        ESP_LOGI(TAG, "CLOSE extra ch=%u", (unsigned)recip);
                         send_channel_simple_to(c, c->extra[i].remote_channel, SSH_MSG_CHANNEL_CLOSE);
                         if (c->extra[i].sftp) {
                             sftp_session_destroy((sftp_session_t *)c->extra[i].sftp);
@@ -1905,8 +2046,19 @@ static int ssh_shell_interactive(ssh_conn_t *c, shell_ctx_t *sctx)
                     send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_EOF);
                     send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_CLOSE);
                     ec->used = false;
-                } else if (strcmp(type, "env") == 0 || strcmp(type, "pty-req") == 0 ||
-                           strcmp(type, "window-change") == 0 || strcmp(type, "signal") == 0) {
+                } else if (strcmp(type, "shell") == 0) {
+                    if (want) {
+                        send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_SUCCESS);
+                    }
+                    ESP_LOGI(TAG, "extra shell requested on ch=%u", (unsigned)ec->local_channel);
+                    extra_shell_start(c, ec);
+                } else if (strcmp(type, "pty-req") == 0) {
+                    ec->pty = true;
+                    if (want) {
+                        send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_SUCCESS);
+                    }
+                } else if (strcmp(type, "env") == 0 || strcmp(type, "window-change") == 0 ||
+                           strcmp(type, "signal") == 0) {
                     if (want) {
                         send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_SUCCESS);
                     }
@@ -2126,8 +2278,19 @@ static int ssh_connection_loop(ssh_conn_t *c)
                     send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_EOF);
                     send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_CLOSE);
                     ec->used = false;
-                } else if (strcmp(type, "env") == 0 || strcmp(type, "pty-req") == 0 ||
-                           strcmp(type, "window-change") == 0 || strcmp(type, "signal") == 0) {
+                } else if (strcmp(type, "shell") == 0) {
+                    if (want) {
+                        send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_SUCCESS);
+                    }
+                    ESP_LOGI(TAG, "extra shell requested on ch=%u (pre-shell)", (unsigned)ec->local_channel);
+                    extra_shell_start(c, ec);
+                } else if (strcmp(type, "pty-req") == 0) {
+                    ec->pty = true;
+                    if (want) {
+                        send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_SUCCESS);
+                    }
+                } else if (strcmp(type, "env") == 0 || strcmp(type, "window-change") == 0 ||
+                           strcmp(type, "signal") == 0) {
                     if (want) {
                         send_channel_simple_to(c, ec->remote_channel, SSH_MSG_CHANNEL_SUCCESS);
                     }
@@ -2157,6 +2320,7 @@ static int ssh_connection_loop(ssh_conn_t *c)
                         break;
                     }
                 }
+                sctx.write = ssh_ctx_write; /* interactive pty needs CRLF for every '\n' */
                 ssh_shell_interactive(c, &sctx);
                 return 0;
             } else if (strcmp(type, "exec") == 0) {
@@ -2273,6 +2437,7 @@ static int ssh_connection_loop(ssh_conn_t *c)
             if (!rb.err && recip != 0) {
                 for (int i = 0; i < SSH_MAX_EXTRA_CHANNELS; i++) {
                     if (c->extra[i].used && c->extra[i].local_channel == recip) {
+                        ESP_LOGI(TAG, "CLOSE extra ch=%u", (unsigned)recip);
                         send_channel_simple_to(c, c->extra[i].remote_channel, SSH_MSG_CHANNEL_CLOSE);
                         if (c->extra[i].sftp) {
                             sftp_session_destroy((sftp_session_t *)c->extra[i].sftp);
@@ -2320,6 +2485,11 @@ static int ssh_connection_loop(ssh_conn_t *c)
                 if (dst->sftp) {
                     sftp_extra_out_t out = {.c = c, .ec = dst};
                     sftp_session_input((sftp_session_t *)dst->sftp, data, dlen, sftp_extra_send, &out);
+                } else if (dst->shell) {
+                    extra_shell_input(c, dst, data, dlen);
+                } else {
+                    ESP_LOGI(TAG, "conn extra data ch=%u len=%u: %.60s", (unsigned)recip,
+                             (unsigned)dlen, (const char *)data);
                 }
             }
         }
