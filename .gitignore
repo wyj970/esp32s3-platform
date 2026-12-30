@@ -21,3 +21,9 @@ backups/
 .idea/
 .DS_Store
 Thumbs.db
+
+# compiled firmware / signed packages (published via GitHub Releases)
+flash/*.bin
+flash/SHA256SUMS.txt
+store/fw/*.bin
+store/packages/*.espkg

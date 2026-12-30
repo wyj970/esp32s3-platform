@@ -1,3 +1,5 @@
+> 注意：开源仓库不包含编译后的 `.bin` 文件，请从 GitHub Releases 下载 `flash/` 下的镜像，或按第 5 节从源码构建后复制到 `flash/`；`flash/flash.ps1` 仍保留。
+
 # ESP32-S3 烧录说明
 
 本文说明如何把本项目的固件烧录到设备（ESP32-S3，16MB Flash / 8MB PSRAM，COMx USB-Serial/JTAG），

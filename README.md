@@ -278,3 +278,13 @@ powershell -ExecutionPolicy Bypass -File src\tools\espman_gui.ps1   # WinForms G
 - 安全提示与漏洞报告方式见 `SECURITY.md`。
 - 仓库中不包含任何真实设备备份、WiFi 密码、SSH 私钥或 Ed25519 签名私钥；示例固件/应用包仅用于演示，**部署前请修改默认密码 `esp32s3` 并使用 `espkg.py keygen` 重新生成签名密钥**。
 - 文档中的 IP、SSID、MAC、主机密钥指纹均为示例值，请按实际环境替换。
+
+---
+
+## 预编译固件与应用包（GitHub Releases）
+
+仓库只保留源码；预编译固件和示例应用包不随 Git 仓库提交，统一发布在：
+
+- https://github.com/wyj970/esp32s3-platform/releases
+
+Release 附件包含：`merged-firmware.bin`、`esp32s3-platform.bin`、`bootloader.bin`、`partition-table.bin`、`ota_data_initial.bin`、`SHA256SUMS.txt`、`store/fw/esp32s3-platform.bin` 以及 `store/packages/*.espkg`。下载后可放回本地 `flash/`、`store/fw/`、`store/packages/` 使用，或用 `src/tools/` 从源码重新构建。
