@@ -22,11 +22,11 @@
 - USB 连接：
   - 原生 USB Serial/JTAG：`VID 303A&PID 1001`，占用 **COMx**，串口参数 115200 8N1
   - 设备 MAC：`aa:bb:cc:dd:ee:ff`
-  - 另有一个 CH340 在 **COM8**，打开报“拒绝访问”（可能被占用/另有一块板，待查）
+  - 另有一个 CH340 在 **其他串口**，打开报“拒绝访问”（可能被占用/另有一块板，待查）
   - 注意：打开 COMx 会触发芯片复位（每次打开会看到 boot 日志）
 - 当前固件（小智，会占着 Flash，刷自制固件前必须备份）：
   - `xiaozhi-esp32` 版本 **1.9.2**，ESP-IDF **v5.5**，编译 2025-09-16
-  - 板型 `bread-compact-wifi`（CompactWifiBoard），UUID `50ad7604-72a2-4551-b1b9-cba42da5688b`
+  - 板型 `bread-compact-wifi`（CompactWifiBoard），UUID `<device-uuid>`
   - 无 WiFi 配置时自开 AP **Xiaozhi-EA7D** / `192.168.4.1`（配网页，不是控制台）
   - MCP 工具：`self.lamp.get_state / turn_on / turn_off`
   - 空闲 SRAM 约 178KB
@@ -37,12 +37,11 @@
 
 ## 3. 本机环境
 
-- development environment
+- 开发环境
 - 已装：git（`D:\Program Files\Git\cmd\git.exe`）、cmake/ninja（w64devkit）
 - 未装：esptool、ESP-IDF、PlatformIO、arduino-cli
 - `python` 是 WindowsApps 空壳（执行无输出），不可直接用；装 ESP-IDF 时会自带 Python
 - C 盘剩余约 12.6GB；github.com / dl.espressif.com 可访问
-- 已有调试脚本：`C:\Users\<user>\AppData\Local\Temp\dev\serial_probe.ps1`（带超时的串口探测）
 
 ---
 
@@ -95,7 +94,7 @@
 
 ## 7. 关键日志摘录（供复用）
 
-- 启动：`Project name: xiaozhi`，`App version: 1.9.2`，`ESP-IDF: v5.5`，`Board: UUID=50ad7604-72a2-4551-b1b9-cba42da5688b SKU=bread-compact-wifi`
+- 启动：`Project name: xiaozhi`，`App version: 1.9.2`，`ESP-IDF: v5.5`，`Board: UUID=<device-uuid> SKU=bread-compact-wifi`
 - PSRAM：`Found 8MB PSRAM device`，`Speed: 80MHz`
 - WiFi：`mode : sta (aa:bb:cc:dd:ee:ff) + softAP (6c:e2:10:68:ea:7d)`，`Access Point started with SSID Xiaozhi-EA7D`，`DHCP server ... 192.168.4.1`
 - 报错：`CompactWifiBoard: Failed to initialize display`（原因：I2C NACK）

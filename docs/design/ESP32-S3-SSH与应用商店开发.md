@@ -22,8 +22,8 @@
 ## 2. 设备概览（详见串口文档）
 
 - 芯片：ESP32-S3（rev v0.2，240MHz），8MB Octal PSRAM，Flash 预计 16MB（待 esptool 确认）
-- USB：原生 USB Serial/JTAG = **COMx**（VID `303A:1001`），MAC `aa:bb:cc:dd:ee:ff`；CH340 在 COM8（拒绝访问）
-- 当前固件：`xiaozhi-esp32` 1.9.2（ESP-IDF v5.5，板型 `bread-compact-wifi`，UUID `50ad7604-72a2-4551-b1b9-cba42da5688b`）；无 WiFi 配置 → AP `Xiaozhi-EA7D` / `192.168.4.1` 配网页
+- USB：原生 USB Serial/JTAG = **COMx**（VID `303A:1001`），MAC `aa:bb:cc:dd:ee:ff`；CH340 在 其他串口（拒绝访问）
+- 当前固件：`xiaozhi-esp32` 1.9.2（ESP-IDF v5.5，板型 `bread-compact-wifi`，UUID `<device-uuid>`）；无 WiFi 配置 → AP `Xiaozhi-EA7D` / `192.168.4.1` 配网页
 - 当前固件**无 SSH、无交互 shell**；OLED 有 I2C NACK 错误（0x3C/接线待查）
 - 刷机覆盖小智 → 必须先备份整片 Flash + NVS
 
@@ -31,7 +31,7 @@
 
 ## 3. 本机环境
 
-- development environment；工作目录为空
+- 开发环境；工作目录为空
 - 已装：git、cmake/ninja（w64devkit）
 - 未装：esptool、ESP-IDF、PlatformIO、arduino-cli；`python` 为 WindowsApps 空壳
 - C 盘剩余约 12.6GB；github.com / dl.espressif.com 可访问

@@ -7,7 +7,7 @@ param(
     [string]$Entry = "app_main",
     [switch]$Wasi
 )
-$py = "<python>"
+$py = "python"
 if ($Wasi) {
     # zig's default WASI stack is 16MB; reduce it so the module fits in 8MB PSRAM
     & $py -m ziglang cc -target wasm32-wasi -O2 "-Wl,-z,stack-size=131072" -o $Out $Src

@@ -78,7 +78,7 @@ sshpass -p esp32s3 ssh -p 22 admin@192.168.1.50 "df"
 仓库自带脚本 `src\tools\ssh_exec.py`（每条命令新建连接）：
 
 ```powershell
-$py = "<python>"
+$py = "python"
 & $py src\tools\ssh_exec.py 192.168.1.50 admin esp32s3 "version" "svc list" "app list"
 ```
 

@@ -1,25 +1,12 @@
-# Load ESP-IDF v5.5.7 environment.
-# External tools live in <ESP-IDF> Python comes from Anaconda env "esp-idf"
-# (<python> Python 3.11 with IDF requirements + esptool + paramiko + ziglang).
-$env:IDF_TOOLS_PATH = "<ESP-IDF>"
-$env:IDF_PATH = "<ESP-IDF>"
-$condaEnv = "<python>"
-# note: do NOT set IDF_PYTHON_ENV_PATH to the conda env (IDF expects a venv layout <env>\Scripts\python.exe);
-# the conda env python is simply first on PATH.
-
-$dirs = @(
-    $condaEnv,
-    "$condaEnv\Scripts",
-    "<ESP-IDF>",
-    "<ESP-IDF>",
-    "<ESP-IDF>",
-    "<ESP-IDF>",
-    "<ESP-IDF>",
-    "<ESP-IDF>",
-    "<ESP-IDF>",
-    "<ESP-IDF>",
-    "<ESP-IDF>"
-)
-$env:PATH = ($dirs -join ";") + ";" + $env:PATH
-$env:OPENOCD_SCRIPTS = "<ESP-IDF>"
-$env:ESP_ROM_ELF_DIR = "<ESP-IDF>"
+# Optional ESP-IDF environment loader for PowerShell.
+# Usage: set IDF_PATH (and optionally IDF_TOOLS_PATH), then: . .\src\tools\idf.ps1
+if (-not $env:IDF_PATH) {
+    Write-Error "IDF_PATH is not set. Install ESP-IDF v5.5.x and run its export script first, or set IDF_PATH."
+    exit 1
+}
+$export = Join-Path $env:IDF_PATH "export.ps1"
+if (Test-Path $export) {
+    . $export
+} else {
+    Write-Host "Using existing ESP-IDF environment: IDF_PATH=$($env:IDF_PATH)"
+}

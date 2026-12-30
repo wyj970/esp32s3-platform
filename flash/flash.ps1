@@ -1,16 +1,14 @@
 # Flash the merged firmware image (bootloader + partition table + otadata + app) to ESP32-S3.
 # Usage:
-#   .\flash.ps1                 # COMx, 460800 baud
-#   .\flash.ps1 -Port COM5
-#   .\flash.ps1 -NoMerged       # write individual bin files (same result as merged)
+#   .\flash.ps1 -Port COMx
+#   .\flash.ps1 -Port COMx -NoMerged       # write individual bin files (same result as merged)
 param(
-    [string]$Port = "COMx",
+    [Parameter(Mandatory=$true)][string]$Port,
     [int]$Baud = 460800,
     [switch]$NoMerged
 )
 $ErrorActionPreference = "Stop"
-$py = "<python>"
-if (-not (Test-Path $py)) { $py = "python" }
+$py = if ($env:PYTHON) { $env:PYTHON } else { "python" }
 $dir = $PSScriptRoot
 if ($NoMerged) {
     & $py -m esptool --chip esp32s3 --port $Port --baud $Baud --before default_reset --after hard_reset `
@@ -20,5 +18,5 @@ if ($NoMerged) {
     & $py -m esptool --chip esp32s3 --port $Port --baud $Baud --before default_reset --after hard_reset `
         write_flash 0x0 "$dir\merged-firmware.bin"
 }
-if ($LASTEXITCODE -eq 0) { Write-Host "Flash OK. Device resets and boots on COMx (USB-Serial/JTAG console, 115200)." }
+if ($LASTEXITCODE -eq 0) { Write-Host "Flash OK. Device resets and boots on $Port (USB-Serial/JTAG console, 115200)." }
 else { Write-Error "Flash failed (exit $LASTEXITCODE). On USB-Serial/JTAG large transfers may occasionally drop; retry." }
